@@ -5,6 +5,7 @@
 import datetime
 
 import pytest
+import sqlalchemy
 from ibp import api, models
 
 # Fresh, so the inmate has no entry-age warning.
@@ -442,6 +443,61 @@ def test_delete_request_with_items(client, seeded):
     client.delete(f"{ITEMS_URL}/{item['id']}")
     assert client.delete(f"/requests/{PACKAGE}").status_code == 204
     assert client.get(f"/requests/{PACKAGE}").status_code == 404
+
+
+def test_delete_request_with_its_books(client, seeded):
+    """Given the contents_revision it showed, a request goes with its books."""
+    add(client)
+    add(client, title="Another book")
+    other = add(client, code=OTHER_PACKAGE)
+    revision = contents_revision(seeded)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 204
+    assert client.get(f"/requests/{PACKAGE}").status_code == 404
+    other_items = client.get(f"/requests/{OTHER_PACKAGE}/items").json()
+    assert [item["id"] for item in other_items] == [other["id"]]
+    with seeded() as session:
+        assert (
+            session.scalar(
+                sqlalchemy.select(sqlalchemy.func.count(models.PackageItem.id))
+            )
+            == 1
+        )
+
+
+def test_delete_request_with_changed_books(client, seeded):
+    """A book added after the caller looked stops the delete."""
+    add(client)
+    revision = contents_revision(seeded)
+    add(client, title="Added meanwhile")
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "The package's books changed since they were shown; "
+        "check them and try again."
+    }
+    assert len(client.get(ITEMS_URL).json()) == 2
+
+
+def test_delete_request_with_registered_book_refused(client, seeded):
+    """A registered book keeps the request, even with its revision."""
+    item = add(client)
+    register(client, item)
+    revision = contents_revision(seeded)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Request has books registered on the portal, so it can't be deleted."
+    }
+    assert client.get(f"/requests/{PACKAGE}").status_code == 200
+
+
+def test_delete_request_with_its_books_unknown(client, seeded):
+    """An unknown request is still a 404."""
+    assert (
+        client.delete("/requests/TEX-00012345-99?contents_revision=0").status_code
+        == 404
+    )
 
 
 # --- Registration queue ------------------------------------------------------
