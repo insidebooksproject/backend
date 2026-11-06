@@ -12,7 +12,7 @@ import logging
 import typing
 
 import sqlalchemy
-from fastapi import Depends, HTTPException, Response, status
+from fastapi import Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
@@ -102,7 +102,9 @@ async def get_address_by_legacy_id(
 @app.delete("/requests/{code}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_request(
     code: str,
-    contents_revision: typing.Optional[int] = None,
+    contents_revision: typing.Annotated[
+        typing.Optional[int], Query(ge=0, le=schemas.MAX_DB_INT)
+    ] = None,
     session: AsyncSession = Depends(get_session),
 ):
     """Delete a request. Its index is never reused.
@@ -113,8 +115,8 @@ async def delete_request(
     changed since the caller showed them), so no book the volunteer didn't see
     is deleted. Either way, a request with any book ever registered on the
     portal (409, even after the items are deleted) can't be deleted: IBP
-    can't undo a TDCJ registration. The conditional ``DELETE`` is the
-    transaction's first statement, so a concurrent item add can't slip in
+    can't undo a TDCJ registration. The first write is conditional on the
+    same checks, so a concurrent item add or registration can't slip in
     between check and delete.
     """
     key = request_key(code)
@@ -130,6 +132,21 @@ async def delete_request(
         conditions.append(models.Request.contents_revision == contents_revision)
 
     async with session.begin():
+        if contents_revision is not None:
+            # Books first (the items reference the request), and only while
+            # the request still qualifies; this is the transaction's first
+            # write. If the request's delete below doesn't happen, raising
+            # rolls this back.
+            await session.execute(
+                sqlalchemy.delete(models.PackageItem)
+                .where(
+                    models.PackageItem.inmate_jurisdiction == key.jurisdiction,
+                    models.PackageItem.inmate_id == key.inmate_id,
+                    models.PackageItem.request_index == key.index,
+                    sqlalchemy.exists().where(*conditions),
+                )
+                .execution_options(synchronize_session=False)
+            )
         deleted = (
             await session.execute(
                 sqlalchemy.delete(models.Request)
@@ -158,17 +175,6 @@ async def delete_request(
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 detail="Request has books recorded; delete them first.",
-            )
-
-        if contents_revision is not None:
-            await session.execute(
-                sqlalchemy.delete(models.PackageItem)
-                .where(
-                    models.PackageItem.inmate_jurisdiction == key.jurisdiction,
-                    models.PackageItem.inmate_id == key.inmate_id,
-                    models.PackageItem.request_index == key.index,
-                )
-                .execution_options(synchronize_session=False)
             )
         logger.debug("deleted request")
 

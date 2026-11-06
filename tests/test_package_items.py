@@ -492,6 +492,42 @@ def test_delete_request_with_registered_book_refused(client, seeded):
     assert client.get(f"/requests/{PACKAGE}").status_code == 200
 
 
+def test_delete_request_with_its_books_under_foreign_keys(client, seeded):
+    """Books go before their request, so enforced foreign keys allow it."""
+    # pylint: disable=import-outside-toplevel
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from ibp.base import app
+
+    add(client)
+    revision = contents_revision(seeded)
+    path = seeded.kw["bind"].url.database
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool)
+
+    @sqlalchemy.event.listens_for(engine.sync_engine, "connect")
+    def enforce_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    async def session_with_foreign_keys():
+        async with AsyncSession(engine) as session:
+            yield session
+
+    app.dependency_overrides[api.get_session] = session_with_foreign_keys
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 204
+    assert client.get(f"/requests/{PACKAGE}").status_code == 404
+
+
+@pytest.mark.parametrize("revision", ["-1", str(2**63), "x"])
+def test_delete_request_bad_revision(client, seeded, revision):
+    """An out-of-range revision is a 422 and deletes nothing."""
+    add(client)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 422
+    assert len(client.get(ITEMS_URL).json()) == 1
+
+
 def test_delete_request_with_its_books_unknown(client, seeded):
     """An unknown request is still a 404."""
     assert (
