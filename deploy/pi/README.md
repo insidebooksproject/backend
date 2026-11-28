@@ -27,9 +27,10 @@ HTTPS.
 | `/srv/ibp/.env` | `IBP_TAG=v…` and the ISBN lookup keys (from `.env.example`; mode 0600) |
 | `/srv/ibp/.env.pre-<tag>`, `compose.yaml.pre-<tag>` | the files as they were before an upgrade replaced them, kept for a rollback |
 | `/srv/ibp/data/data.db` | the database, owned by `jstarr` (uid 1000), in WAL mode |
-| `/srv/ibp/logs/` | the error logs, owned by `jstarr` (uid 1000) like `data/`: `backend.jsonl` (the backend's own WARNING and above) and `client-errors.jsonl` (the browser reports, `POST /api/client-errors`), each rotated at 5 MiB with 4 old files kept. Not under `data/`, so the backups stay the database only |
+| `/srv/ibp/logs/` | the error logs, owned by the container's user (`IBP_UID`:`IBP_GID`, default 1000:1000, `jstarr`) like `data/`, mode 0750, each file 0640 (they can hold inmate data): `backend.jsonl` (the backend's own WARNING and above) and `client-errors.jsonl` (the browser reports, `POST /api/client-errors`), each rotated at 5 MiB with 4 old files kept. Not under `data/`, so the backups stay the database only |
 | `/srv/ibp/data/data.db-wal`, `data.db-shm` | the database's write-ahead log and its index, there while anything has it open: part of the database, so `data.db` is never copied, moved or replaced without them while they exist (see below) |
 | `~/.local/bin/ibp-backup` + timer | backups, see [`scripts/backup/`](../../scripts/backup/README.md) |
+| `~/backups/ibp-pinned/` | the backup each upgrade took just before switching (`before-<tag>-<time>.db.zst`, named in `/srv/ibp/.backup-before-<tag>`), for its rollback; outside `ibp-backup`'s rotation, so never pruned: delete old ones by hand |
 | `~/.local/bin/ibp-label-refund` + timer | unused-label refunds, see [`scripts/label-refund/`](../../scripts/label-refund/README.md) |
 | `~/.local/bin/ibp-shipment-sync` + timer | shipment tracking, see [`scripts/shipment-sync/`](../../scripts/shipment-sync/README.md) |
 | `/usr/local/bin/ibp-error-digest` + timer (root) | weekly redacted error digest in `/srv/ibp-logs/digest/`, see [`scripts/error-digest/`](../../scripts/error-digest/README.md) |
@@ -85,7 +86,8 @@ WAL doesn't work over a network filesystem, so `data/` must never be on one
        (
          set -Eeuo pipefail
          trap 'echo "SETUP STOPPED: fix the failed step and run this block again" >&2' ERR
-         sudo install -d -o jstarr -g jstarr /srv/ibp /srv/ibp/data /srv/ibp/logs
+         sudo install -d -o jstarr -g jstarr /srv/ibp /srv/ibp/data
+         sudo install -d -o jstarr -g jstarr -m 0750 /srv/ibp/logs
          # A re-run keeps what an earlier attempt made: the checkout, the
          # edited .env and the database (which the backend may have written).
          [ -d ~/ibp-backend ] || git clone https://github.com/insidebooksproject/backend.git ~/ibp-backend
@@ -140,58 +142,199 @@ container's user (`IBP_UID`, uid 1000, `jstarr`) as `data/` is: if it were
 missing, Docker would create it owned by root and the backend couldn't
 write it. That step changes nothing on a Pi that already has it.
 
-The block stops the shipment timer and holds the sync's run lock while it
-runs, so no sync can start on the new image and migrate the database before
-the backup; it starts the timer again at the end if it was running before.
-It keeps the first saved copy of the previous `.env` if it is run again.
+Since v1.0.23 the backend makes its log files 0640 (and a log directory it
+creates 0750), and the block closes what an older release left open: it
+sets `/srv/ibp/logs` to 0750 and each `*.jsonl*` file in it, rotated copies
+too, to 0640, all owned by the user `compose.yaml` will run the new
+container as, so the backend can still write them: `IBP_UID`:`IBP_GID`
+exported in the shell's environment (what `docker compose` sees), else
+from the edited `.env` (quotes, spaces and a trailing comment are
+ignored), else 1000. They must be plain numbers there (no `${...}`); the
+block stops, saying so, before it changes anything if one isn't. Only
+owners and modes change, never a file's content, and an unchanged owner is
+left as it is, so it is safe to run again.
+
+The order keeps the running version whole until a backup exists, and no
+sync can start on either image until the new version is up:
+
+1. The new `.env` is edited as a copy, `.env.next-<new tag>`, and checked
+   while nothing else has changed: its `IBP_TAG` must be the new tag (and
+   an `IBP_TAG` exported in the shell, which compose would use instead,
+   must match it), the ids numbers.
+2. The shipment timer is disabled and stopped (`disable --now`), so not
+   even a reboot starts a sync until the end; whether it was enabled and
+   running is kept, once. The block waits for a running sync and holds the
+   sync's run lock.
+3. A fresh backup (`ibp-backup`, which reads only the database, not
+   `.env`), stopping if it fails. That backup is copied, never moved, to
+   `~/backups/ibp-pinned/before-<new tag>-<time>.db.zst`, outside the
+   backups `ibp-backup` prunes, and its path written to
+   `/srv/ibp/.backup-before-<new tag>` (each attempt that gets this far
+   writes its own) and printed, for a rollback.
+4. Only then the log owner is set and the copy swapped in as `.env`.
+5. Pull, start and wait until both containers are healthy
+   (`up -d --wait`), check `/api/health`, and only then enable and start
+   the timer again as it was.
+
+If the block stops, its message says what it left and how to resume the
+timer for the version `.env` names. Before the swap, `.env` names the
+running version, which a reboot starts; the message says how to put the
+log owner back if the ownership step or the swap failed. After the swap
+(a pull or start that failed or was interrupted), finish by running the
+block again: it sees that `.env` already names the new tag and only runs
+the pull onward (pull, start, health check, timer), without a new backup,
+so `.backup-before-<new tag>` still names the one taken before the swap.
+Don't start the timer by hand before the new version is healthy, or a
+sync could run the new image's migration against a stack that isn't up.
+If the new version can't be made to run, roll back (below) with the
+pinned backup. A re-run keeps the first saved copy of the previous `.env`
+and the timer's first recorded state.
 
     (
       set -Eeuo pipefail
-      trap 'echo "UPGRADE STOPPED: fix the failed step and run this block again (the shipment timer stays stopped until it completes)" >&2' ERR
+      left="nothing has changed: the shipment timer, .env and the log owner are as they were"
+      trap 'echo "UPGRADE STOPPED: $left. Fix the failed step and run this block again." >&2' ERR
       cd /srv/ibp
+      # A value as compose reads it: without quotes or spaces; and a
+      # setting of an .env file (setting FILE NAME): its last one, with or
+      # without "export", without a trailing comment. Every tag and id
+      # below is read with these.
+      clean() { printf '%s' "$1" | tr -d "\"' \t\r"; }
+      setting() {
+        local value
+        value=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$2[[:space:]]*=//p" "$1" | tail -n 1)
+        clean "${value%%[[:space:]]#*}"
+      }
       # Save the previous .env once: a re-run after .env was edited must
       # not replace the saved copy with the new tag.
       saved=.env.pre-<new tag>
       if [ ! -e "$saved" ]; then cp -p .env "$saved"; fi
-      saved_tag=$(sed -n 's/^IBP_TAG=//p' "$saved")
+      saved_tag=$(setting "$saved" IBP_TAG)
       if [ -z "$saved_tag" ] || [ "$saved_tag" = "<new tag>" ]; then
         echo "NOT UPGRADED: $saved names ${saved_tag:-no IBP_TAG}, not the version to roll back to; fix it by hand first"
         exit 1
       fi
-      # No sync may start until the new version is up: one on the new image
-      # would migrate the database before the backup. The timer's state is
-      # kept, once, to restore it at the end.
+      next=.env.next-<new tag>
       timer_was=.shipment-timer-before-<new tag>
-      if [ ! -e "$timer_was" ]; then
-        timer_state=$(systemctl show -p ActiveState --value ibp-shipment-sync.timer)
-        printf '%s\n' "$timer_state" > "$timer_was"
+      marker=.backup-before-<new tag>
+      # Compose takes an exported IBP_TAG over .env's.
+      if exported_tag=$(printenv IBP_TAG) && [ "$(clean "$exported_tag")" != "<new tag>" ]; then
+        echo "NOT UPGRADED: IBP_TAG is exported as '$exported_tag', which compose would deploy instead of <new tag>; unset it and run this block again; nothing has changed"
+        exit 1
       fi
-      sudo systemctl stop ibp-shipment-sync.timer
-      # Wait for a sync already running: the service (a running oneshot is
-      # "activating") and any one-off backend container (an older wrapper's has
-      # no label of its own). Each query must succeed: a failed one stops the
-      # block instead of reading as "nothing running".
-      while :; do
-        state=$(systemctl show -p ActiveState --value ibp-shipment-sync.service)
-        case "$state" in active | activating | deactivating | reloading) sleep 5; continue ;; esac
-        running=$(docker ps -q --filter label=com.docker.compose.oneoff=True --filter label=com.docker.compose.service=ibp-backend)
-        if [ -z "$running" ]; then break; fi
-        sleep 5
-      done
+      live_tag=$(setting .env IBP_TAG)
+      if [ "$live_tag" = "<new tag>" ]; then
+        # The swap was made by an earlier run: only finish, and only with
+        # the backup it pinned before the swap.
+        pinned=""
+        if [ -s "$marker" ]; then read -r pinned < "$marker"; fi
+        if [ -z "$pinned" ] || [ ! -s "$pinned" ]; then
+          echo "NOT UPGRADED: .env already names <new tag>, but $marker names no pinned backup that exists and isn't empty, so this isn't an upgrade this block switched; nothing has changed; find out how .env came to name <new tag> before going on"
+          exit 1
+        fi
+        echo "Finishing: .env already names <new tag>; the backup from before the switch is $pinned"
+        left=".env names <new tag> and the shipment timer is disabled; run this block again to finish, or roll back with the backup in $marker; don't start the timer before the new version is healthy"
+      else
+        # The new .env is edited as a copy, kept if this block is run again:
+        # .env itself changes only once a backup exists and no sync can start.
+        if [ ! -e "$next" ]; then cp -p .env "$next"; fi
+        "${EDITOR:-nano}" "$next"                # new IBP_TAG
+        next_tag=$(setting "$next" IBP_TAG)
+        if [ "$next_tag" != "<new tag>" ]; then
+          echo "NOT UPGRADED: $next names IBP_TAG '${next_tag}', not <new tag>; fix it and run this block again; nothing has changed"
+          exit 1
+        fi
+        # The container's user, as compose will run it: IBP_UID/IBP_GID as
+        # exported (what docker compose sees), else the copy's, else 1000.
+        owner_id() {
+          local value
+          if value=$(printenv "$1"); then value=$(clean "$value"); else value=$(setting "$next" "$1"); fi
+          case "$value" in
+            '') value=1000 ;;
+            *[!0-9]*)
+              echo "NOT UPGRADED: $1 is '$value', not a number; set it to the uid or gid itself in $next (or the environment) and run this block again; nothing has changed" >&2
+              return 1 ;;
+          esac
+          printf '%s\n' "$value"
+        }
+        log_uid=$(owner_id IBP_UID)
+        log_gid=$(owner_id IBP_GID)
+        # No sync may start, not even after a reboot, until the new version
+        # is up: one on either image could migrate the database before the
+        # backup, or past the running web image. Whether the timer was
+        # enabled and running is kept, once, to put it back at the end.
+        if [ ! -e "$timer_was" ]; then
+          enabled=$(systemctl show -p UnitFileState --value ibp-shipment-sync.timer)
+          active=$(systemctl show -p ActiveState --value ibp-shipment-sync.timer)
+          printf '%s %s\n' "$enabled" "$active" > "$timer_was"
+        fi
+      fi
+      # A finishing run after the timer was already put back has no record.
+      was_enabled=restored was_active=restored
+      if [ -e "$timer_was" ]; then read -r was_enabled was_active < "$timer_was"; fi
+      resume=""
+      if [ "$was_enabled" = enabled ]; then resume="sudo systemctl enable ibp-shipment-sync.timer"; fi
+      if [ "$was_active" = active ]; then resume="${resume:+$resume && }sudo systemctl start ibp-shipment-sync.timer"; fi
+      resume=${resume:-nothing (it was disabled and stopped before, or is back already)}
+      if [ "$live_tag" != "<new tag>" ]; then
+        left="the shipment timer may be disabled; .env (still $live_tag) and the log owner are unchanged, so the current version still runs; to stay on it, resume the timer: $resume"
+        sudo systemctl disable --now ibp-shipment-sync.timer
+        left="the shipment timer is disabled; .env (still $live_tag) and the log owner are unchanged, so the current version still runs; to stay on it, resume the timer: $resume"
+        # Wait for a sync already running: the service (a running oneshot is
+        # "activating") and any one-off backend container (an older wrapper's has
+        # no label of its own). Each query must succeed: a failed one stops the
+        # block instead of reading as "nothing running".
+        while :; do
+          state=$(systemctl show -p ActiveState --value ibp-shipment-sync.service)
+          case "$state" in active | activating | deactivating | reloading) sleep 5; continue ;; esac
+          running=$(docker ps -q --filter label=com.docker.compose.oneoff=True --filter label=com.docker.compose.service=ibp-backend)
+          if [ -z "$running" ]; then break; fi
+          sleep 5
+        done
+      fi
       # Hold the sync's run lock (the wrapper's) for the rest of the block, so
       # no sync can start until it is done.
       mkdir -p ~/.local/state/ibp-shipment-sync
       exec 9>>~/.local/state/ibp-shipment-sync/run.lock
-      flock -n 9 || { echo "NOT UPGRADED: a shipment sync holds its run lock; wait for it to finish and run this block again"; exit 1; }
-      "${EDITOR:-nano}" .env                     # new IBP_TAG
-      sudo systemctl start ibp-backup.service    # a fresh backup first
-      sudo install -d -o jstarr -g jstarr -m 0755 /srv/ibp/logs
+      flock -n 9 || { echo "NOT UPGRADED: a shipment sync holds its run lock; wait for it to finish and run this block again; $left"; exit 1; }
+      if [ "$live_tag" != "<new tag>" ]; then
+        # A fresh backup of the database as the current version left it; the
+        # service fails if the backup does (an integrity check included). It
+        # is pinned outside ibp-backup's rotation for a rollback.
+        sudo systemctl start ibp-backup.service
+        backup=$(ls -1 ~/backups/ibp/data-*.db.zst | sort | tail -n 1)
+        mkdir -p ~/backups/ibp-pinned
+        pinned=~/backups/ibp-pinned/before-<new tag>-$(date +%Y-%m-%d_%H%M%S).db.zst
+        cp -p "$backup" "$pinned"
+        # Named only while .env still names the running version: once the
+        # switch is made, the marker keeps the backup from before it.
+        if [ "$(setting .env IBP_TAG)" = "<new tag>" ]; then
+          echo "NOT UPGRADED: .env changed to <new tag> during this run; $marker is left as it was and the shipment timer disabled; check .env by hand"
+          exit 1
+        fi
+        printf '%s\n' "$pinned" > "$marker"
+        echo "Backup for a rollback: $pinned (named in /srv/ibp/$marker)"
+        # The error logs: the new container's user owns the directory, closed
+        # to other users, and its files, 0640 (no change if the owner is the
+        # same). Then the new .env takes effect.
+        old_owner=$(stat -c %u:%g /srv/ibp/logs 2>/dev/null || echo none)
+        restore="sudo chown -R $old_owner /srv/ibp/logs"
+        if [ "$old_owner" = none ]; then restore="nothing (there was no /srv/ibp/logs)"; fi
+        left="the shipment timer is disabled and .env unchanged (still $live_tag), but the logs may be owned by $log_uid:$log_gid for the new version; to stay on the current version, put the owner back ($restore) and resume the timer: $resume"
+        sudo install -d -o "$log_uid" -g "$log_gid" -m 0750 /srv/ibp/logs
+        sudo find /srv/ibp/logs -maxdepth 1 -type f -name '*.jsonl*' -exec chown "$log_uid:$log_gid" {} + -exec chmod 0640 {} +
+        mv "$next" .env
+        left=".env names <new tag> and the shipment timer is disabled; run this block again to finish, or roll back with the backup in .backup-before-<new tag>; don't start the timer before the new version is healthy"
+      fi
       docker compose pull
-      docker compose up -d
-      docker image prune -f
-      read -r timer_state < "$timer_was"
-      if [ "$timer_state" = active ]; then sudo systemctl start ibp-shipment-sync.timer; fi
+      docker compose up -d --wait
+      curl -fsS -o /dev/null http://localhost/api/health
+      left="<new tag> is up and healthy, but the shipment timer may not be back; resume it: $resume"
+      if [ "$was_enabled" = enabled ]; then sudo systemctl enable ibp-shipment-sync.timer; fi
+      if [ "$was_active" = active ]; then sudo systemctl start ibp-shipment-sync.timer; fi
       rm -f "$timer_was"
+      left="<new tag> is up and healthy and the shipment timer as it was; only the clean-up of old images failed"
+      docker image prune -f
     )
 
 The links between requests and labels (`package_shipments`) are stored, and
@@ -266,16 +409,21 @@ under the old image names.
 
 If the new release ran a database migration, the old backend can't start
 on the migrated database, so restore the backup taken just before the
-upgrade with the block below (writes since then are lost, but the database
-it replaces is kept, with its SQLite side files, which must not stay
-beside the restored database, in a new `data/before-rollback-…`
-directory). It stops the shipment timer and holds
+upgrade with the block below, `<pinned backup>` in it replaced by the
+path in `/srv/ibp/.backup-before-<new tag>` (the upgrade printed it; it is
+pinned in `~/backups/ibp-pinned/`, outside the backups `ibp-backup`
+prunes). Writes since then are lost, but the database it replaces is
+kept, with its SQLite side files, which must not stay beside the restored
+database, in a new `data/before-rollback-…` directory. It stops the shipment timer and holds
 the sync's run lock throughout, so no sync can migrate the restored
 database, and it stops the backup timer and waits for a backup in progress,
 so none has the database open while it is swapped; it checks everything
 that can fail before moving any file, and it can be run again after a
-failure. It leaves the shipment timer stopped, and starts the backup timer
-again at the end if it was running:
+failure. Once the old version is up and answering `/api/health`, it
+starts the backup timer again if it was running. It leaves the shipment
+timer stopped, and ends with the commands that put it back as it was
+before the upgrade (enabled, running, or neither: the upgrade disables it),
+to run once the old wrapper is in place:
 
     (
       set -Eeuo pipefail
@@ -284,7 +432,14 @@ again at the end if it was running:
       # Every check that can fail comes before anything is moved.
       previous=.env.pre-<new tag>
       [ -s "$previous" ] || { echo "NOT ROLLED BACK: $previous is missing or empty; nothing was changed"; exit 1; }
-      previous_tag=$(sed -n 's/^IBP_TAG=//p' "$previous")
+      # The same parser as the upgrade block: quotes, `export` and a comment.
+      clean() { printf '%s' "$1" | tr -d "\"' \t\r"; }
+      setting() {
+        local value
+        value=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$2[[:space:]]*=//p" "$1" | tail -n 1)
+        clean "${value%%[[:space:]]#*}"
+      }
+      previous_tag=$(setting "$previous" IBP_TAG)
       [ -n "$previous_tag" ] || { echo "NOT ROLLED BACK: $previous names no IBP_TAG; nothing was changed"; exit 1; }
       # No sync may start on the new image and migrate the restored database,
       # and no backup may have the database open while it is swapped. The
@@ -293,6 +448,19 @@ again at the end if it was running:
       if [ ! -e "$backup_was" ]; then
         timer_state=$(systemctl show -p ActiveState --value ibp-backup.timer)
         printf '%s\n' "$timer_state" > "$backup_was"
+      fi
+      # The shipment timer's state to put back once the old version is
+      # healthy, kept once: as the upgrade recorded it before disabling it
+      # (if the upgrade stopped before putting it back), else as it is now.
+      sync_was=.shipment-timer-before-rollback
+      if [ ! -e "$sync_was" ]; then
+        if [ -s .shipment-timer-before-<new tag> ]; then
+          cp -p .shipment-timer-before-<new tag> "$sync_was"
+        else
+          enabled=$(systemctl show -p UnitFileState --value ibp-shipment-sync.timer)
+          active=$(systemctl show -p ActiveState --value ibp-shipment-sync.timer)
+          printf '%s %s\n' "$enabled" "$active" > "$sync_was"
+        fi
       fi
       sudo systemctl stop ibp-shipment-sync.timer ibp-backup.timer
       # Wait for a sync or a backup already running: the services (a running
@@ -319,7 +487,7 @@ again at the end if it was running:
       mkdir -p ~/restore
       staging=~/restore/data-$EPOCHSECONDS-$$.db
       rm -f "$staging"
-      zstd -d ~/backups/ibp/data-<before upgrade>.db.zst -o "$staging" || { echo "NOT RESTORED: the backup did not decompress; nothing was changed"; exit 1; }
+      zstd -d <pinned backup> -o "$staging" || { echo "NOT RESTORED: the backup did not decompress; nothing was changed"; exit 1; }
       check=$(sqlite3 "$staging" 'PRAGMA integrity_check;') || check="failed"
       [ "$check" = ok ] || { echo "NOT RESTORED: the backup failed its integrity check; nothing was changed; pick another backup"; exit 1; }
       # Stage the new files beside the live ones, and a new directory for
@@ -352,10 +520,15 @@ again at the end if it was running:
       mv data/data.db.restoring data/data.db
       mv .env.restoring .env
       rm -f "$marker"
-      docker compose up -d
-      docker compose ps                         # both on the old tag, healthy
+      docker compose up -d --wait               # both on the old tag, healthy
+      curl -fsS -o /dev/null http://localhost/api/health
       read -r timer_state < "$backup_was"
       if [ "$timer_state" = active ]; then sudo systemctl start ibp-backup.timer; fi
       rm -f "$backup_was"
-      echo "ROLLED BACK to $previous_tag; the database it replaced is in /srv/ibp/$aside. The shipment timer is still stopped: start it (sudo systemctl start ibp-shipment-sync.timer) only once the old version is confirmed healthy, and first reinstall the old wrapper and units from a checkout of $previous_tag if the rollback crosses the release that changed them."
+      read -r was_enabled was_active < "$sync_was"
+      resume=""
+      if [ "$was_enabled" = enabled ]; then resume="sudo systemctl enable ibp-shipment-sync.timer"; fi
+      if [ "$was_active" = active ]; then resume="${resume:+$resume && }sudo systemctl start ibp-shipment-sync.timer"; fi
+      resume=${resume:-nothing: it was disabled and stopped before the upgrade}
+      echo "ROLLED BACK to $previous_tag, healthy; the database it replaced is in /srv/ibp/$aside. The shipment timer is still stopped: first reinstall the old wrapper and units from a checkout of $previous_tag if the rollback crosses the release that changed them, then put the timer back as it was before the upgrade ($resume; the state is in /srv/ibp/$sync_was, which you can delete then)."
     )
