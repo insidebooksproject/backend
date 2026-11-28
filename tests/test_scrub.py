@@ -202,7 +202,7 @@ def test_a_value_is_replaced_with_its_digits(text, expected):
     assert scrub_secrets(text) == expected
 
 
-@pytest.mark.parametrize("separator", ["\r", "\r\n", "\n", " ", " "])
+@pytest.mark.parametrize("separator", ["\r", "\r\n", "\n"])
 def test_each_line_is_scrubbed_on_its_own(separator):
     """An unclosed quoted value ends with its line, whatever ends it, and
     the separators are kept as they were."""
@@ -214,3 +214,18 @@ def test_each_line_is_scrubbed_on_its_own(separator):
     assert scrub_secrets(text) == text
     text = f"token=abc{separator}token=def{separator}"
     assert scrub_secrets(text) == f"token=<secret>{separator}token=<secret>{separator}"
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029"])
+def test_unicode_separators_do_not_split_a_quoted_value(separator):
+    """U+2028 and U+2029 are valid inside a JSON string, so they don't end a
+    line: a quoted credential holding one is still replaced whole."""
+    text = '{"clientCredentials": "' + separator + 'dummy-secret-value"} failed'
+    out = scrub_secrets(text)
+    assert "dummy-secret-value" not in out
+    assert out.endswith(" failed")
+    text = f"token=abc{separator}token=def"
+    out = scrub_secrets(text)
+    assert "abc" not in out and "def" not in out
+    text = f'password: \\"letmein{separator}diagnostic "new details"'
+    assert "letmein" not in scrub_secrets(text)

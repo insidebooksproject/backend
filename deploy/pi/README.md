@@ -432,7 +432,14 @@ to run once the old wrapper is in place:
       # Every check that can fail comes before anything is moved.
       previous=.env.pre-<new tag>
       [ -s "$previous" ] || { echo "NOT ROLLED BACK: $previous is missing or empty; nothing was changed"; exit 1; }
-      previous_tag=$(sed -n 's/^IBP_TAG=//p' "$previous")
+      # The same parser as the upgrade block: quotes, `export` and a comment.
+      clean() { printf '%s' "$1" | tr -d "\"' \t\r"; }
+      setting() {
+        local value
+        value=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$2[[:space:]]*=//p" "$1" | tail -n 1)
+        clean "${value%%[[:space:]]#*}"
+      }
+      previous_tag=$(setting "$previous" IBP_TAG)
       [ -n "$previous_tag" ] || { echo "NOT ROLLED BACK: $previous names no IBP_TAG; nothing was changed"; exit 1; }
       # No sync may start on the new image and migrate the restored database,
       # and no backup may have the database open while it is swapped. The
