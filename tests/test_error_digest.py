@@ -1953,3 +1953,16 @@ def test_scrub_of_long_escaped_quotes_is_cheap(text):
 def test_unclosed_escaped_quote_secret_ends_at_a_break_or_quote(separator):
     text = 'password: \\"letmein' + separator + 'diagnostic "new details"'
     assert "letmein" not in digest.redact(text)
+
+
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n", "\u2028", "\u2029", " "])
+def test_a_secret_never_exposes_the_next_one(separator):
+    for text in (
+        'password: \\"firstDummy' + separator + 'session="secondDummy"',
+        'password: "firstDummy' + separator + 'session="secondDummy"',
+        "password: 'firstDummy" + separator + "session='secondDummy'",
+        'password: \\"letmein' + separator + 'diagnostic "new details"',
+    ):
+        out = digest.redact(text)
+        for dummy in ("firstDummy", "secondDummy", "letmein"):
+            assert dummy not in out, (text, out)
