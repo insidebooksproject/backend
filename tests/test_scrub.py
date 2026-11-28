@@ -229,3 +229,16 @@ def test_unicode_separators_do_not_split_a_quoted_value(separator):
     assert "abc" not in out and "def" not in out
     text = f'password: \\"letmein{separator}diagnostic "new details"'
     assert "letmein" not in scrub_secrets(text)
+
+
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n", "\u2028", "\u2029", " "])
+def test_a_secret_never_exposes_the_next_one(separator):
+    for text in (
+        'password: \\"firstDummy' + separator + 'session="secondDummy"',
+        'password: "firstDummy' + separator + 'session="secondDummy"',
+        "password: 'firstDummy" + separator + "session='secondDummy'",
+        'password: \\"letmein' + separator + 'diagnostic "new details"',
+    ):
+        out = scrub_secrets(text)
+        for dummy in ("firstDummy", "secondDummy", "letmein"):
+            assert dummy not in out, (text, out)

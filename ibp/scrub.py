@@ -53,15 +53,17 @@ CREDENTIAL_PATH = re.compile(
 # run up to a separator. The key is tried
 # only at the start of a word (not at each ``-`` inside one, as ``\b``
 # would), so a long ``a-a-a-...`` run costs one try, not one per dash.
+SECRET_TAIL = re.compile(r"(?<=<secret>)[^\s\"'<>]+[\"']")
 SECRET_PAIR = re.compile(
     r"(?P<key>(?<![\w-])[\w-]*(?:key|token|secret|password|passwd|pwd|signature|sig"
     r"|auth|authorization|session|cookie|credentials?)s?)"
     r"(?P<sep>(?:\\?[\"'])?[ \t]*[=:][ \t]*)(?!(?:Bearer|Basic|Token)[ \t])"
     r"(?P<value>"
     # \"...\" (JSON in a JSON string): \\\" is an escaped quote inside it.
-    # Unclosed, it ends before a plain quote (one can't appear inside it)
-    # or a line break.
-    r"\\\"(?>\\\\\\\"|\\\\\\\\|\\[^\"\\\n]|[^\"\\\n])*(?:\\\"|(?=[\"\r\u2028\u2029])|$)"
+    r"\\\"(?>\\\\\\\"|\\\\\\\\|\\[^\"\\\n]|[^\"\\\n])*(?:\\\"|$)"
+    # Unclosed (the line ends at a CR or a Unicode separator before its
+    # closing \"): only the first word goes, so the next key is still seen.
+    r"|\\\"[^\s\"\\]*"
     r"|\"(?>\\[^\n]|[^\"\\\n])*\"?"
     r"|'(?>\\[^\n]|[^'\\\n])*'?"
     r"|[^\s&\"',;<>]+)",
@@ -129,5 +131,8 @@ def _scrub_line(text: str) -> str:
     out = CREDENTIAL_PATH.sub(lambda m: f"{m['prefix'] or m['slack']}{SECRET}", out)
     out = AUTH_SCHEME.sub(lambda m: f"{m['scheme']} {SECRET}", out)
     out = SECRET_PAIR.sub(lambda m: f"{m['key']}{m['sep']}{SECRET}", out)
+    # A quoted value the text made ambiguous (`password: "a session="b"`)
+    # can leave a word ending in a quote right after the marker: it goes too.
+    out = SECRET_TAIL.sub("", out)
     out = JWT.sub(SECRET, out)
     return TOKEN.sub(SECRET, out)
