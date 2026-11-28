@@ -1966,3 +1966,16 @@ def test_a_secret_never_exposes_the_next_one(separator):
         out = digest.redact(text)
         for dummy in ("firstDummy", "secondDummy", "letmein"):
             assert dummy not in out, (text, out)
+
+
+def test_an_ambiguous_quoted_secret_goes_to_the_end_of_its_line():
+    out = digest.redact('login failed: password=\\"dummy first second" rejected')
+    assert "dummy" not in out and "first second" not in out
+
+
+def test_a_url_password_keeps_the_rest_of_the_request():
+    out = digest.redact(
+        'GET "https://user:password@ibp.example/api/books" connection timed out'
+    )
+    assert "password@" not in out
+    assert "ibp.example/api/books" in out and "connection timed out" in out
