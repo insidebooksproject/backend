@@ -1947,3 +1947,9 @@ def test_scrub_of_long_escaped_quotes_is_cheap(text):
     start = time.perf_counter()
     digest.scrub(text)
     assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n", "\u2028", "\u2029"])
+def test_unclosed_escaped_quote_secret_ends_at_a_break_or_quote(separator):
+    text = 'password: \\"letmein' + separator + 'diagnostic "new details"'
+    assert "letmein" not in digest.redact(text)
