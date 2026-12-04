@@ -158,11 +158,16 @@ class UnitUpdate(BaseModel):
 
 
 class RequestUpdate(BaseModel):
-    """Schema for updating an existing Request."""
+    """Schema for editing a request (``PUT /requests/{code}``).
 
-    date_processed: Optional[datetime.date] = None
-    date_postmarked: Optional[datetime.date] = None
-    action: Optional[ActionEnum] = None
+    Both fields are required and nothing else is taken (422): the processed
+    date, index and legacy number are not editable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    date_postmarked: datetime.date
+    action: ActionEnum
 
 
 class CommentUpdate(BaseModel):

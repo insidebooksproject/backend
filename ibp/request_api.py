@@ -4,7 +4,8 @@ A request's code is the text on its label, e.g. ``TEX-01234567-2``
 (jurisdiction, inmate number, request index; see ``labels.parse_request_code``).
 A malformed code is a 404, like an unknown one. Requests are created at
 ``POST /inmates/{jurisdiction}/{inmate_id}/requests`` (``ibp/api.py``), whose
-response includes the code.
+response includes the code, and are edited (postmark date and action) or
+deleted here.
 """
 
 import io
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from . import models, schemas
+from . import models, schemas, warnings
 from .addresses import address_request
 from .api import address_by_legacy_request_id, get_session, inmate_by_legacy_request_id
 from .base import app
@@ -190,6 +191,74 @@ def has_rows(
         model.inmate_jurisdiction == key.jurisdiction,
         model.inmate_id == key.inmate_id,
         model.request_index == key.index,
+    )
+
+
+@app.put("/requests/{code}", response_model=schemas.Request)
+async def update_request(
+    code: str,
+    request_data: schemas.RequestUpdate,
+    session: AsyncSession = Depends(get_session),
+):
+    """Edit a request's postmark date and action, e.g. to fix a mistake at
+    intake without deleting it (which would orphan its printed label: its
+    index is never reused). The label shows neither, so it stays valid.
+
+    The action goes through ``models.Request.set_action`` with the inmate's
+    unit now: a Tossed request that becomes Filled records it, a Filled one
+    keeps what it recorded, a Tossed one has none. A Filled request with
+    books can't become Tossed, under the same rules as ``delete_request``
+    (409: books recorded, or any ever registered on the portal). Saving the
+    values it has changes nothing. ``contents_revision`` doesn't change: the
+    package's books don't.
+
+    Concurrency: the transaction's first statement is the request's
+    ``contents_revision`` update by 0 (see ``ibp/package_api.py``), so it
+    holds SQLite's write lock before it checks for books. A book added at
+    once (which takes the same lock first, then checks that the request is
+    Filled) either commits before the check, and the edit is refused, or
+    waits and then finds the request Tossed.
+    """
+    key = request_key(code)
+    async with session.begin():
+        await update_contents_revision(session, key, 0)
+        request = await load_request(session, code, selectinload(models.Request.inmate))
+        action = request_data.action.value
+        if (
+            request.action == schemas.ActionEnum.FILLED.value
+            and action != schemas.ActionEnum.FILLED.value
+            and await session.scalar(sqlalchemy.select(has_books(key)))
+        ):
+            raise await books_conflict(session, key, "tossed")
+
+        request.date_postmarked = request_data.date_postmarked
+        request.set_action(action, request.inmate.unit_name)
+        await session.flush()
+        logger.debug("updated request")
+        return schemas.Request.model_validate(request)
+
+
+@app.post("/requests/{code}/validate", response_model=schemas.RequestValidationWarnings)
+async def validate_request_update(
+    code: str,
+    request_data: schemas.RequestUpdate,
+    session: AsyncSession = Depends(get_session),
+):
+    """Warnings for an edit of a request, before it is saved. Writes nothing.
+
+    Like ``POST /inmates/{jurisdiction}/{inmate_id}/requests/validate``, but
+    the postmark date is compared with the inmate's other requests only, as
+    the request would always be compared with itself.
+    """
+    request = await load_request(
+        session,
+        code,
+        selectinload(models.Request.inmate).selectinload(models.Inmate.requests),
+    )
+    inmate = request.inmate
+    return schemas.RequestValidationWarnings(
+        **warnings.inmate(inmate),
+        **warnings.request(inmate, request_data.date_postmarked, request.index),
     )
 
 
