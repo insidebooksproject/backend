@@ -67,9 +67,16 @@ def inmate(inmate_: models.Inmate) -> dict[str, str]:
 
 
 def _request_postmarkdate_warning(
-    inmate_: models.Inmate, postmarkdate: datetime.date
+    inmate_: models.Inmate,
+    postmarkdate: datetime.date,
+    editing: typing.Optional[int] = None,
 ) -> typing.Iterable[typing.Tuple[str, str]]:
-    "Yield a postmarkdate warning about a request if any." ""
+    """Yield a postmarkdate warning about a request if any.
+
+    The date is compared with the inmate's latest Filled request, leaving out
+    the request with index ``editing`` (one being edited would otherwise
+    always be compared with itself).
+    """
 
     key = "postmarkdate"
 
@@ -81,7 +88,7 @@ def _request_postmarkdate_warning(
         return
 
     def was_filled(request_):
-        return request_.action == "Filled"
+        return request_.action == "Filled" and request_.index != editing
 
     requests = filter(was_filled, inmate_.requests)
 
@@ -102,6 +109,16 @@ def _request_postmarkdate_warning(
         yield key, f"Only {td.days} days since last postmark."
 
 
-def request(inmate_: models.Inmate, postmarkdate: datetime.date) -> dict[str, str]:
-    """Generate warnings about a given request."""
-    return dict(itertools.chain(_request_postmarkdate_warning(inmate_, postmarkdate)))
+def request(
+    inmate_: models.Inmate,
+    postmarkdate: datetime.date,
+    editing: typing.Optional[int] = None,
+) -> dict[str, str]:
+    """Generate warnings about a given request.
+
+    For a new request ``editing`` is None; for an edit it is the index of the
+    request being edited, which the request is not compared with.
+    """
+    return dict(
+        itertools.chain(_request_postmarkdate_warning(inmate_, postmarkdate, editing))
+    )
