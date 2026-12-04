@@ -73,9 +73,11 @@ def _request_postmarkdate_warning(
 ) -> typing.Iterable[typing.Tuple[str, str]]:
     """Yield a postmarkdate warning about a request if any.
 
-    The date is compared with the inmate's latest Filled request, leaving out
-    the request with index ``editing`` (one being edited would otherwise
-    always be compared with itself).
+    The date is compared with the inmate's latest Filled request. For an
+    edit (``editing`` is the request's index) that is the latest of the ones
+    recorded before it, so the warning is the one it would have had if it
+    had been recorded with this date: compared with itself or with a request
+    recorded since, every edit of an older request would warn the same way.
     """
 
     key = "postmarkdate"
@@ -88,7 +90,9 @@ def _request_postmarkdate_warning(
         return
 
     def was_filled(request_):
-        return request_.action == "Filled" and request_.index != editing
+        return request_.action == "Filled" and (
+            editing is None or request_.index < editing
+        )
 
     requests = filter(was_filled, inmate_.requests)
 
@@ -117,7 +121,8 @@ def request(
     """Generate warnings about a given request.
 
     For a new request ``editing`` is None; for an edit it is the index of the
-    request being edited, which the request is not compared with.
+    request being edited, which is compared only with the requests recorded
+    before it.
     """
     return dict(
         itertools.chain(_request_postmarkdate_warning(inmate_, postmarkdate, editing))

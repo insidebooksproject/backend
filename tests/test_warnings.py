@@ -115,7 +115,7 @@ def test_edited_request_is_not_compared_with_itself():
 
 
 def test_edited_request_is_compared_with_the_others():
-    """An edit still warns against the inmate's other filled requests."""
+    """An edit still warns against the filled requests recorded before it."""
     inmate_ = _inmate_with_requests(
         ("Filled", _days_ago(40)), ("Filled", _days_ago(10)), ("Tossed", _days_ago(5))
     )
@@ -125,6 +125,18 @@ def test_edited_request_is_compared_with_the_others():
     assert result == {
         "postmarkdate": "There is a request with a postmark after this one."
     }
+
+
+def test_edited_request_is_not_compared_with_later_ones():
+    """An edit isn't compared with a request recorded after it, so fixing an
+    older request doesn't always warn that a later postmark exists."""
+    inmate_ = _inmate_with_requests(
+        ("Filled", _days_ago(40)), ("Filled", _days_ago(10)), ("Filled", _days_ago(5))
+    )
+    assert not warnings.request(inmate_, _days_ago(41), editing=0)
+    assert not warnings.request(inmate_, _days_ago(7), editing=0)
+    result = warnings.request(inmate_, _days_ago(38), editing=1)
+    assert result == {"postmarkdate": "Only 2 days since last postmark."}
 
 
 def test_edit_keeps_the_future_postmark_warning():

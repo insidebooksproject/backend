@@ -204,8 +204,9 @@ only a warning, as when a request is added.
 `POST /requests/{code}/validate`, with the same body, returns the warnings
 for the edit before it is saved, like
 `POST /inmates/{jurisdiction}/{inmate_id}/requests/validate`, except that
-the postmark is compared with the inmate's other requests only. It writes
-nothing.
+the postmark is compared only with the inmate's requests recorded before
+this one, so the warning is the one the request would have had if it had
+been recorded with that date. It writes nothing.
 
 The shipment links (`package_shipments`, below) are derived and are not
 changed by an edit: a request tossed or filled by an edit gains or loses its

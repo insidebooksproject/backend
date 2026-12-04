@@ -340,9 +340,9 @@ def test_validate_leaves_the_edited_request_out(client, seeded):
     assert new["postmarkdate"] == "No time has transpired since the last postmark."
 
 
-def test_validate_compares_with_the_other_requests(client, seeded):
-    """The edited postmark is still compared with the inmate's other Filled
-    requests."""
+def test_validate_compares_with_the_requests_recorded_before(client, seeded):
+    """The edited postmark is compared with the Filled requests recorded
+    before the edited one, not with itself or with a later one."""
     response = client.post(
         REQUESTS_URL,
         json={
@@ -354,13 +354,17 @@ def test_validate_compares_with_the_other_requests(client, seeded):
     newer = response.json()["code"]
     warnings = validate(client, newer, date_postmarked="2026-09-15", action="Filled")
     assert warnings["postmarkdate"] == "Only 14 days since last postmark."
+    # Nothing was recorded before the first request, so the later postmark
+    # of ``newer`` doesn't make every edit of it warn.
     warnings = validate(client, FILLED, date_postmarked="2026-09-10", action="Filled")
+    assert warnings["postmarkdate"] is None
+    # Compared with the first request, not with ``newer`` (the same day).
+    warnings = validate(client, TOSSED, date_postmarked="2026-09-25", action="Filled")
+    assert warnings["postmarkdate"] == "Only 24 days since last postmark."
+    warnings = validate(client, TOSSED, date_postmarked="2026-08-20", action="Filled")
     assert warnings["postmarkdate"] == (
         "There is a request with a postmark after this one."
     )
-    # The Tossed request is never compared with.
-    warnings = validate(client, TOSSED, date_postmarked="2026-09-25", action="Filled")
-    assert warnings["postmarkdate"] == "No time has transpired since the last postmark."
 
 
 def test_validate_warns_of_a_future_postmark_and_the_inmate(client, seeded):

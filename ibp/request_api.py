@@ -247,8 +247,9 @@ async def validate_request_update(
     """Warnings for an edit of a request, before it is saved. Writes nothing.
 
     Like ``POST /inmates/{jurisdiction}/{inmate_id}/requests/validate``, but
-    the postmark date is compared with the inmate's other requests only, as
-    the request would always be compared with itself.
+    the postmark date is compared only with the inmate's requests recorded
+    before this one (``warnings.request``): the warning is the one the
+    request would have had if it had been recorded with this date.
     """
     request = await load_request(
         session,
