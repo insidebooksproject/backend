@@ -185,6 +185,35 @@ and alembic revision `d2a6f8c3e1b7` rewrote the codes already stored for Texas
 inmates. `Unknown` means the provider said so; no value at all is null. A value
 not in the tables is stored unchanged and logged as a warning.
 
+## Editing a request
+
+`PUT /requests/{code}` with `{"date_postmarked": "YYYY-MM-DD", "action":
+"Filled" | "Tossed"}` (both required; any other field, the processed date
+included, is a 422) corrects a request's postmark date and action and
+returns the request as `POST /inmates/{jurisdiction}/{inmate_id}/requests`
+does. It saves deleting a request and adding a new one, which gets a new
+index and so orphans a label already printed; the label shows neither
+field, so it stays valid. A request that becomes Filled records the
+inmate's unit now, one that stays Filled keeps the unit it recorded, and a
+Tossed one has none (`models.Request.set_action`). A Filled request with
+books can't become Tossed (409), under the same rules as deleting it: delete
+the books first, and one with any book ever registered on the portal can't
+be tossed at all. `contents_revision` doesn't change. A future postmark is
+only a warning, as when a request is added.
+
+`POST /requests/{code}/validate`, with the same body, returns the warnings
+for the edit before it is saved, like
+`POST /inmates/{jurisdiction}/{inmate_id}/requests/validate`, except that
+the postmark is compared with the inmate's other requests only. It writes
+nothing.
+
+The shipment links (`package_shipments`, below) are derived and are not
+changed by an edit: a request tossed or filled by an edit gains or loses its
+`inmate_number` and `unit_session` links at the next rebuild (the daily
+sync, or `--rebuild-links`). Until then the request's shipments list may
+still show a label it no longer links to (the delivery latency counts only
+Filled requests, so such a link on a Tossed one is never counted).
+
 ## Request addresses
 
 `GET /requests/{code}/address` (and `GET /requests/legacy/{legacy_id}/address`,
