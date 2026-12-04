@@ -37,12 +37,11 @@ from .api import get_session
 from .base import app
 from .book_api import VOLUNTEER
 from .labels import RequestKey, label_package_id
-from .request_api import load_request, request_key
+from .request_api import load_request, request_key, update_contents_revision
 from .titles import title_key
 
 logger = logging.getLogger(__name__)
 
-REQUEST_NOT_FOUND = "Request not found."
 ITEM_NOT_FOUND = "Item not found."
 
 # An item id path parameter; out of range is a 422, before it reaches SQLite.
@@ -80,31 +79,6 @@ def request_code(jurisdiction: str, inmate_id: int, index: int) -> str:
 def tdcj_number(inmate_id: int) -> str:
     """An inmate number as the portal shows it (zero-padded to 8 digits)."""
     return f"{inmate_id:08d}"
-
-
-async def update_contents_revision(
-    session: AsyncSession, key: RequestKey, increment: int
-) -> None:
-    """Add ``increment`` to a request's ``contents_revision``, or 404.
-
-    With ``increment=0`` it changes nothing but still takes SQLite's write
-    lock, for a write that only knows later whether the contents change.
-    """
-    found = (
-        await session.execute(
-            sqlalchemy.update(models.Request)
-            .where(
-                models.Request.inmate_jurisdiction == key.jurisdiction,
-                models.Request.inmate_id == key.inmate_id,
-                models.Request.index == key.index,
-            )
-            .values(contents_revision=models.Request.contents_revision + increment)
-            .returning(models.Request.index)
-            .execution_options(synchronize_session=False)
-        )
-    ).scalar_one_or_none()
-    if found is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
 
 
 async def bump_contents_revision(session: AsyncSession, code: str) -> RequestKey:

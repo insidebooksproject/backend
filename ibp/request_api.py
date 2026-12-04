@@ -30,12 +30,14 @@ from .labels import (
 
 logger = logging.getLogger(__name__)
 
+REQUEST_NOT_FOUND = "Request not found."
+
 
 def request_key(code: str) -> RequestKey:
     """Parse a request code, or 404 "Request not found." if malformed."""
     key = parse_request_code(code)
     if key is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Request not found.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
     return key
 
 
@@ -54,8 +56,34 @@ async def load_request(session: AsyncSession, code: str, *options) -> models.Req
         )
     ).scalar_one_or_none()
     if request is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Request not found.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
     return request
+
+
+async def update_contents_revision(
+    session: AsyncSession, key: RequestKey, increment: int
+) -> None:
+    """Add ``increment`` to a request's ``contents_revision``, or 404.
+
+    With ``increment=0`` it changes nothing but still takes SQLite's write
+    lock, for a write that only knows later whether the contents change (see
+    the module docstring of ``ibp/package_api.py``).
+    """
+    found = (
+        await session.execute(
+            sqlalchemy.update(models.Request)
+            .where(
+                models.Request.inmate_jurisdiction == key.jurisdiction,
+                models.Request.inmate_id == key.inmate_id,
+                models.Request.index == key.index,
+            )
+            .values(contents_revision=models.Request.contents_revision + increment)
+            .returning(models.Request.index)
+            .execution_options(synchronize_session=False)
+        )
+    ).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
 
 
 async def load_request_with_unit(session: AsyncSession, code: str) -> models.Request:
@@ -112,8 +140,7 @@ async def delete_request(code: str, session: AsyncSession = Depends(get_session)
                     models.Request.inmate_jurisdiction == key.jurisdiction,
                     models.Request.inmate_id == key.inmate_id,
                     models.Request.index == key.index,
-                    ~has_rows(models.PackageItem, key),
-                    ~has_rows(models.Registration, key),
+                    ~has_books(key),
                 )
                 .returning(models.Request.index)
                 .execution_options(synchronize_session=False)
@@ -122,19 +149,37 @@ async def delete_request(code: str, session: AsyncSession = Depends(get_session)
 
         if deleted is None:
             await load_request(session, code)
-            if await session.scalar(
-                sqlalchemy.select(has_rows(models.Registration, key))
-            ):
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    detail="Request has books registered on the portal, "
-                    "so it can't be deleted.",
-                )
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                detail="Request has books recorded; delete them first.",
-            )
+            raise await books_conflict(session, key, "deleted")
         logger.debug("deleted request")
+
+
+def has_books(key: RequestKey) -> sqlalchemy.ColumnElement[bool]:
+    """Whether the request with ``key`` has books recorded, or ever had one
+    registered on the portal (its ``registrations`` rows outlive the items)."""
+    return sqlalchemy.or_(
+        has_rows(models.PackageItem, key), has_rows(models.Registration, key)
+    )
+
+
+async def books_conflict(
+    session: AsyncSession, key: RequestKey, refused: str
+) -> HTTPException:
+    """The 409 for a request that has books (``has_books``) and so can't be
+    ``refused`` (e.g. "deleted").
+
+    A registration is named first: deleting the items doesn't remove it, so
+    "delete them first" would not help.
+    """
+    if await session.scalar(sqlalchemy.select(has_rows(models.Registration, key))):
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Request has books registered on the portal, "
+            f"so it can't be {refused}.",
+        )
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        detail="Request has books recorded; delete them first.",
+    )
 
 
 def has_rows(
