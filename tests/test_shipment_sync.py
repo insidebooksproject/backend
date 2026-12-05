@@ -537,6 +537,99 @@ def test_same_named_units_at_different_streets_stay_ambiguous(api_db):
 
 
 @pytest.fixture
+def held_name_matcher(api_db):
+    """Units whose names labels write inside a longer line, one name inside
+    another, and a state highway (invented names and addresses)."""
+    with api_db() as session:
+        units = [
+            add_unit(
+                session,
+                "DANIEL",
+                street1="Daniel Unit",
+                street2="900 Daniel Rd",
+                zipcode="79000",
+            ),
+            add_unit(
+                session,
+                "O'DANIEL",
+                street1="Patrick L. O'Daniel Unit",
+                street2="100 Example Rd",
+                zipcode="79000",
+            ),
+            add_unit(
+                session,
+                "ALPHA",
+                street1="Alpha Unit",
+                street2="200 Alpha Rd",
+                zipcode="79000",
+            ),
+            add_unit(
+                session,
+                "GENERIC",
+                street1="Correctional Unit",
+                street2="300 Generic Rd",
+                zipcode="79000",
+            ),
+            add_unit(
+                session,
+                "TELL",
+                street1="Tell Unit",
+                street2="3899 TX-98",
+                zipcode="75500",
+            ),
+        ]
+        return UnitMatcher(units)
+
+
+@pytest.mark.parametrize(
+    "address, unit",
+    [
+        # A name among other words, with an address no unit has, or none.
+        (
+            {"company": "C/O ALPHA UNIT", "street1": "123 Nowhere St", "zip": "79000"},
+            ("Texas", "ALPHA"),
+        ),
+        (
+            {"company": "ATTN: LIBRARY - ALPHA UNIT", "zip": "79000-1234"},
+            ("Texas", "ALPHA"),
+        ),
+        # A street mistyped past telling, at the named unit's number.
+        (
+            {"company": "C/O ALPHA UNIT", "street1": "200 ALPAH RD", "zip": "79000"},
+            ("Texas", "ALPHA"),
+        ),
+        # Only in the unit's own ZIP.
+        ({"company": "C/O ALPHA UNIT", "zip": "79999"}, None),
+        # The longest name a line holds.
+        (
+            {"company": "C/O PATRICK L O'DANIEL UNIT", "zip": "79000"},
+            ("Texas", "O'DANIEL"),
+        ),
+        # A held name the street contradicts gives way to the address.
+        (
+            {
+                "company": "ATTN LIBRARY O'DANIEL UNIT",
+                "street1": "100 EXAMPLE RD",
+                "zip": "79000",
+            },
+            ("Texas", "O'DANIEL"),
+        ),
+        # A name of facility words only is never held.
+        ({"company": "C/O DOE CORRECTIONAL UNIT", "zip": "79000"}, None),
+        # A state highway spelled another way, with no name.
+        (
+            {"street1": "3899 STATE HIGHWAY 98", "zip": "75500-5669"},
+            ("Texas", "TELL"),
+        ),
+    ],
+)
+def test_unit_matching_by_a_name_inside_a_line(held_name_matcher, address, unit):
+    """A display name among other words names its unit in the label's ZIP,
+    unless the address contradicts it."""
+    assert held_name_matcher.by_address(address) == unit
+
+
+@pytest.fixture
 def evidence_matcher(api_db):
     """A Texas unit, a Federal unit elsewhere, and units with malformed or
     empty ZIPs (invented names and addresses)."""
