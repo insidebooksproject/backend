@@ -318,6 +318,18 @@ DECIDED = {"decided_by": "claude", "decided_at": "2026-12-02 12:00:00"}
         ),
         ({"category": "private", "facility_name": "Someone", **DECIDED}, False),
         ({"category": "private", "city": "EXAMPLETON", **DECIDED}, False),
+        ({"category": "private", "note": "100 Example Rd", **DECIDED}, False),
+        ({"category": "undecided", "note": "x"}, False),
+        (
+            {
+                "category": "county_jail",
+                "facility_name": "Example County Jail",
+                "zip5": "77000",
+                "note": "mail to the jail",
+                **DECIDED,
+            },
+            True,
+        ),
         ({"category": "undecided", "decided_at": "2026-12-02 12:00:00"}, False),
         ({"category": "undecided", "decided_by": "claude"}, False),
         ({"category": "undecided", "zip5": "77000"}, False),
@@ -328,7 +340,7 @@ DECIDED = {"decided_by": "claude", "decided_at": "2026-12-02 12:00:00"}
 )
 def test_checks_hold(tmp_path: Path, build, values, allowed):
     """A decision is recorded with who and when; only an institution has a
-    name and address, and it must have its name and ZIP."""
+    name, address or note, and it must have its name and ZIP."""
     engine = build(tmp_path)
     try:
         if allowed:

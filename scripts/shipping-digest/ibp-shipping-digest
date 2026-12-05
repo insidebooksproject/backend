@@ -155,6 +155,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error(f"--name is required for {args.category}")
         if args.category not in INSTITUTIONS and args.name is not None:
             parser.error(f"--name is only for an institution, not {args.category}")
+        if args.category not in INSTITUTIONS and args.note is not None:
+            parser.error(f"--note is only for an institution, not {args.category}")
     return args
 
 

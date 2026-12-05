@@ -661,9 +661,10 @@ class Facility(Base):
     ``ibp/facility_registry.py``) sets its ``category`` once, and the sync
     never writes a decided row. A ``private`` row (a home, or anything that
     is not an institution) holds only its key, category and decision: no
-    name and no address. An institution's row also holds the facility's
-    name, as the decision gave it, and its plain address (``address_line``
-    is a P.O. box or street in canonical words). The checks keep it so.
+    name, no address and no note (free text could hold either). An
+    institution's row also holds the facility's name, as the decision gave
+    it, its plain address (``address_line`` is a P.O. box or street in
+    canonical words) and an optional note. The checks keep it so.
     """
 
     __tablename__ = "facilities"
@@ -678,7 +679,7 @@ class Facility(Base):
         CheckConstraint(
             "category NOT IN ('undecided', 'private') OR (facility_name IS NULL"
             " AND address_line IS NULL AND city IS NULL AND state IS NULL"
-            " AND zip5 IS NULL)",
+            " AND zip5 IS NULL AND note IS NULL)",
             name="address_only_for_institutions",
         ),
         CheckConstraint(

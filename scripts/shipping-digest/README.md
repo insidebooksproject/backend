@@ -32,7 +32,8 @@ same rules as `ibp/facilities.py`: `KEY` is 16 lowercase hex digits;
 `state_prison`, `other_institution`, `private` (and, for `change` only,
 `undecided`); `--name` (letters, digits, space and `.,&()/-`, up to 80) is
 required for an institution and refused for `private` or `undecided`;
-`--by` is a lowercase name; `--note` is plain text up to 200. The module's
+`--by` is a lowercase name; `--note` is plain text up to 200, for an
+institution only (free text about a home could hold its address). The module's
 command line is rebuilt from the checked values, never passed through.
 
 ## Privacy
@@ -42,7 +43,7 @@ read from EasyPost by the label's id at that moment (GET only), so a key
 can be decided; the name line is never read. An address is stored only
 when a decision makes the key an institution, as the facility's plain
 address under the name the decision gives it. A `private` key keeps no
-name and no address, and is never shown with one again. `report` prints no
+name, no address and no note, and is never shown with an address again. `report` prints no
 key, address or recipient: only unit and institution names.
 
 ## Exit status

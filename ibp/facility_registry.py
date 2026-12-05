@@ -19,8 +19,9 @@ patterns of ``ibp.facilities`` before the database or EasyPost is touched;
 a bad one exits 64. An address read from EasyPost is shown, and stored only
 when a decision makes the key an institution (``facilities.INSTITUTIONS``):
 then the facility's name (as the decision gives it) and plain address
-(``facilities.facility_address``) are kept. A ``private`` key keeps no name
-and no address.
+(``facilities.facility_address``) are kept. A ``private`` key keeps no name,
+no address and no note: ``--name`` and ``--note`` are for an institution
+only, since free text about a home could hold its address.
 
 Exit status: 0 ok; 1 an EasyPost, database or other failure; 2 no usable
 EasyPost key (only when one is needed); 3 refused (an unknown key, a key
@@ -174,6 +175,8 @@ def parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
             parser.error(f"--name is required for {args.category}")
         if args.category not in INSTITUTIONS and args.name is not None:
             parser.error(f"--name is only for an institution, not {args.category}")
+        if args.category not in INSTITUTIONS and args.note is not None:
+            parser.error(f"--note is only for an institution, not {args.category}")
     return args
 
 
@@ -386,8 +389,8 @@ def record(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     found: Optional[FacilityAddress],
     now: datetime.datetime,
 ) -> None:
-    """Write a decision into ``row``: an institution gets its name and
-    address, anything else none; ``undecided`` clears the decision too."""
+    """Write a decision into ``row``: an institution gets its name, address
+    and note, anything else none; ``undecided`` clears the decision too."""
     row.category = category
     institution = category in INSTITUTIONS and found is not None
     row.facility_name = args.name if institution else None
@@ -398,7 +401,7 @@ def record(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     decided = category != UNDECIDED
     row.decided_by = args.by if decided else None
     row.decided_at = now if decided else None
-    row.note = args.note if decided else None
+    row.note = args.note if institution else None
 
 
 def decide(

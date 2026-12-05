@@ -415,7 +415,8 @@ as EasyPost has it then (read by id, GET only, never the name line), so it
 can be decided; that address is stored only when the decision is an
 institution, as the facility's plain address with the name the decision
 gives it. A `private` row keeps only its key, category and decision: no
-name and no address, so a home is asked about once and never shown again.
+name, no address and no note (`--note` is for an institution only), so a
+home is asked about once and never shown again.
 The table's checks enforce it.
 
 ### Shipping digest

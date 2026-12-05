@@ -114,7 +114,7 @@ def upgrade() -> None:
             sa.CheckConstraint(
                 "category NOT IN ('undecided', 'private') OR (facility_name IS NULL"
                 " AND address_line IS NULL AND city IS NULL AND state IS NULL"
-                " AND zip5 IS NULL)",
+                " AND zip5 IS NULL AND note IS NULL)",
                 name=op.f('ck_facilities_address_only_for_institutions'),
             ),
             sa.CheckConstraint(
