@@ -520,6 +520,47 @@ def test_delete_request_with_its_books_under_foreign_keys(client, seeded):
     assert client.get(f"/requests/{PACKAGE}").status_code == 404
 
 
+@pytest.mark.parametrize("failure", ["matches nothing", "raises"])
+def test_delete_request_keeps_books_if_request_stays(client, seeded, failure):
+    """With a revision, the books' delete runs first; if the request's own
+    delete then doesn't happen, the books' is rolled back with it."""
+    add(client)
+    add(client, title="Another book")
+    revision = contents_revision(seeded)
+
+    def break_request_delete(_conn, _cursor, statement, parameters, _context, _many):
+        if not statement.startswith("DELETE FROM requests"):
+            return statement, parameters
+        if failure == "raises":
+            raise sqlalchemy.exc.OperationalError(statement, parameters, Exception())
+        return statement.replace(" RETURNING ", " AND 0 RETURNING "), parameters
+
+    sqlalchemy.event.listen(
+        sqlalchemy.engine.Engine,
+        "before_cursor_execute",
+        break_request_delete,
+        retval=True,
+    )
+    try:
+        url = f"/requests/{PACKAGE}?contents_revision={revision}"
+        if failure == "raises":
+            with pytest.raises(sqlalchemy.exc.OperationalError):
+                client.delete(url)
+        else:
+            assert client.delete(url).status_code == 409
+    finally:
+        sqlalchemy.event.remove(
+            sqlalchemy.engine.Engine, "before_cursor_execute", break_request_delete
+        )
+
+    assert client.get(f"/requests/{PACKAGE}").status_code == 200
+    assert [item["title"] for item in client.get(ITEMS_URL).json()] == [
+        "War and Peace",
+        "Another book",
+    ]
+    assert contents_revision(seeded) == revision
+
+
 @pytest.mark.parametrize("revision", ["-1", str(2**63), "x"])
 def test_delete_request_bad_revision(client, seeded, revision):
     """An out-of-range revision is a 422 and deletes nothing."""
