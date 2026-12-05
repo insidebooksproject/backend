@@ -99,6 +99,23 @@ def add_shipment(
     return shipment
 
 
+def add_facility(
+    session: Session, key: str, category: str = "undecided", **columns: Any
+) -> models.Facility:
+    """Add a facilities row; a decided one gets a decision recorded (and an
+    institution an invented name and ZIP) unless ``columns`` give them."""
+    values: dict[str, Any] = {"first_seen_at": utc("2026-01-01T12:00")}
+    if category != "undecided":
+        values.update(decided_by="test", decided_at=utc("2026-01-02T12:00"))
+    if category not in ("undecided", "private"):
+        values.update(facility_name=f"Example {category}", zip5="77000")
+    facility = models.Facility(
+        facility_key=key, category=category, **{**values, **columns}
+    )
+    session.add(facility)
+    return facility
+
+
 def links(session: Session) -> set[tuple]:
     """Every link as (jurisdiction, inmate id, request index, label id, basis)."""
     return {

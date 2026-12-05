@@ -34,12 +34,16 @@ and orphans every decision: bump ``KEY_VERSION`` and re-key instead
 (``tests/test_facilities.py`` pins keys of fixed addresses to catch it).
 """
 
+import datetime
 import hashlib
 import re
 from collections.abc import Callable
 from typing import NamedTuple, Optional
 
-from .models import FACILITY_CATEGORIES
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
+
+from .models import FACILITY_CATEGORIES, Facility
 from .unit_places import is_street, po_box, street_parts, street_tokens, words, zip5
 
 # --- categories ----------------------------------------------------------------
@@ -371,3 +375,44 @@ def suggest_category(address: Address) -> Optional[str]:
         if rule.applies(text):
             return rule.category
     return None
+
+
+# --- the registry rows the sync keeps ------------------------------------------
+
+
+def ensure_facility(
+    session: Session,
+    key: str,
+    suggestion: Optional[str],
+    now: datetime.datetime,
+) -> bool:
+    """Make sure a label's facility key has its ``facilities`` row; return
+    whether anything was written.
+
+    An unseen key gets an ``undecided`` row with ``suggestion``. An
+    undecided row without a suggestion gets this one (the first suggestion
+    is kept). Anything else is left alone: the sync never writes a decided
+    row, and never deletes one. Runs in the caller's transaction, so the
+    label and its row commit together; the lookup autoflushes, so a row
+    added earlier in the same transaction is found.
+    """
+    row = session.scalar(sa.select(Facility).where(Facility.facility_key == key))
+    if row is None:
+        session.add(
+            Facility(
+                facility_key=key,
+                category=UNDECIDED,
+                suggested_category=suggestion,
+                first_seen_at=now,
+            )
+        )
+        session.flush()
+        return True
+    if (
+        row.category == UNDECIDED
+        and row.suggested_category is None
+        and suggestion is not None
+    ):
+        row.suggested_category = suggestion
+        return True
+    return False

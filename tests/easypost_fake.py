@@ -59,7 +59,8 @@ def shipment(
 
     By default it is addressed to an invented person ``NAME #<8 digits>`` at
     the invented unit address; ``overrides`` replace top-level fields, and
-    ``name``, ``company``, ``street1``, ``street2`` and ``zip`` the address's.
+    ``name``, ``company``, ``street1``, ``street2``, ``city``, ``state`` and
+    ``zip`` the address's.
     """
     address = {
         "object": "Address",
@@ -72,7 +73,7 @@ def shipment(
         "zip": ZIPCODE,
         "country": "US",
     }
-    for field in ("name", "company", "street1", "street2", "zip"):
+    for field in ("name", "company", "street1", "street2", "city", "state", "zip"):
         if field in overrides:
             address[field] = overrides.pop(field)
     events = events if events is not None else [event(created, "pre_transit")]
