@@ -47,7 +47,11 @@ can be decided; the name line is never read. An address is stored only
 when a decision makes the key an institution, as the facility's plain
 address under the name the decision gives it. A `private` key keeps no
 name, no address and no note, and is never shown with an address again. `report` prints no
-key, address or recipient: only unit and institution names.
+key, address or recipient: only unit and institution names. The one-off
+container runs with Docker's logging driver `none` (a compose override the
+wrapper writes for each run and removes after it), so the address lines
+`undecided` prints reach the caller over the attached stream only and are
+never written to Docker's json-file container log.
 
 ## Exit status
 

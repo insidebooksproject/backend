@@ -18,6 +18,11 @@ mounted read-only into the one-off container only when the command reads
 addresses from EasyPost (GET only): ``undecided`` without ``--no-address``,
 and ``decide`` or ``change`` to an institution.
 
+The one-off container runs with Docker's logging driver ``none`` (a compose
+override written for the run and removed after it), so its stdout, which
+for ``undecided`` holds labels' address lines, reaches the caller only and
+is never written to Docker's json-file log (``x-logging`` in compose.yaml).
+
 Each run holds the shipment sync's own run lock, so it never starts while a
 sync, an upgrade or a rollback (which swap the database under that lock)
 is running; it exits 75 instead.
@@ -35,6 +40,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -81,6 +87,14 @@ LAST_YEAR = 2100
 TIMEZONE = "America/Chicago"
 # From ibp/facility_registry.py.
 LIMIT_MAX = 500
+
+# The compose override each run is given: no container log (see the module
+# docstring). The attached output still reaches the caller.
+NO_LOG = """services:
+  ibp-backend:
+    logging:
+      driver: none
+"""
 
 DIGEST = "ibp.shipping_digest"
 REGISTRY = "ibp.facility_registry"
@@ -218,19 +232,24 @@ def module_argv(args: argparse.Namespace) -> list[str]:
     return argv
 
 
-def build_command(key_file: Path, argv: list[str], key: bool) -> list[str]:
+def build_command(
+    key_file: Path, argv: list[str], key: bool, no_log: Path | None = None
+) -> list[str]:
     """The docker compose command running ``python -m <argv>``; the key file
-    is mounted (and named to the module) only if ``key``, never passed."""
+    is mounted (and named to the module) only if ``key``, never passed; the
+    override file ``no_log`` (``NO_LOG``), if given, follows the stack's."""
     mount: list[str] = []
     key_args: list[str] = []
     if key:
         mount = ["-v", f"{key_file}:{KEY_IN_CONTAINER}:ro"]
         key_args = ["--key-file", KEY_IN_CONTAINER]
+    override = ["-f", str(no_log)] if no_log is not None else []
     return [
         "docker",
         "compose",
         "-f",
         COMPOSE,
+        *override,
         "run",
         "--rm",
         "--no-deps",
@@ -293,8 +312,11 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return NO_KEY
-        command = build_command(key_file, module_argv(args), key)
-        return subprocess.run(command, check=False).returncode
+        with tempfile.TemporaryDirectory(prefix="ibp-shipping-digest-") as tmp:
+            no_log = Path(tmp) / "no-log.yaml"
+            no_log.write_text(NO_LOG, encoding="utf-8")
+            command = build_command(key_file, module_argv(args), key, no_log)
+            return subprocess.run(command, check=False).returncode
     finally:
         lock.close()
 

@@ -272,6 +272,27 @@ def test_a_missing_key_exits_2_when_one_is_needed(host, capsys, text):
     assert len(recorder.commands) == 3
 
 
+def test_the_container_keeps_no_log(host, monkeypatch):
+    """Each run adds an override giving the one-off container no log, so an
+    address it prints is never kept in Docker's json-file log; the override
+    is gone after the run."""
+    _, recorder = host
+    seen = []
+
+    def run(command, **kwargs):
+        override = Path(command[command.index(wrapper.COMPOSE) + 2])
+        seen.append((command[:6], override, override.read_text()))
+        return recorder(command, **kwargs)
+
+    monkeypatch.setattr(wrapper.subprocess, "run", run)
+    assert wrapper.main(["undecided", "--no-address"]) == 0
+    ((start, override, text),) = seen
+    assert start == ["docker", "compose", "-f", wrapper.COMPOSE, "-f", str(override)]
+    assert text == wrapper.NO_LOG
+    assert "ibp-backend:\n    logging:\n      driver: none\n" in text
+    assert not override.exists()
+
+
 def test_the_key_itself_is_never_on_the_command_line(host):
     """Only the key file's path is passed to docker."""
     root, recorder = host
