@@ -42,17 +42,17 @@ def seeded(api_db, client):
 
 
 def stored(api_db, code: str) -> tuple:
-    """A stored request's postmark, action, unit (or ``"not recorded"``) and
-    contents_revision."""
+    """A stored request's postmark, action, unit_name, unit_recorded and
+    contents_revision (the unit's name and flag each checked on its own)."""
     index = int(code.rsplit("-", 1)[1])
     with api_db() as session:
         request = session.get(models.Request, ("Texas", 12345, index))
         assert request is not None
-        unit = request.unit_name if request.unit_recorded else "not recorded"
         return (
             request.date_postmarked.isoformat(),
             request.action,
-            unit,
+            request.unit_name,
+            request.unit_recorded,
             request.contents_revision,
         )
 
@@ -91,7 +91,7 @@ def test_edit_postmark(client, seeded):
         "code": FILLED,
         "contents_revision": 0,
     }
-    assert stored(seeded, FILLED) == ("2026-08-30", "Filled", "ALPHA", 0)
+    assert stored(seeded, FILLED) == ("2026-08-30", "Filled", "ALPHA", True, 0)
     by_code = {
         request["code"]: request
         for request in client.get("/inmates/Texas/12345").json()["requests"]
@@ -134,7 +134,7 @@ def test_filled_to_tossed_clears_the_unit(client, seeded):
     response = edit(client, FILLED, date_postmarked="2026-09-01", action="Tossed")
     assert response.status_code == 200
     assert response.json()["action"] == "Tossed"
-    assert stored(seeded, FILLED) == ("2026-09-01", "Tossed", "not recorded", 0)
+    assert stored(seeded, FILLED) == ("2026-09-01", "Tossed", None, False, 0)
     assert client.get(f"/requests/{FILLED}").status_code == 409
 
 
@@ -144,7 +144,7 @@ def test_tossed_to_filled_records_the_unit_now(client, seeded):
     response = edit(client, TOSSED, date_postmarked="2026-09-20", action="Filled")
     assert response.status_code == 200
     assert response.json()["action"] == "Filled"
-    assert stored(seeded, TOSSED) == ("2026-09-20", "Filled", "BETA", 0)
+    assert stored(seeded, TOSSED) == ("2026-09-20", "Filled", "BETA", True, 0)
     assert client.get(f"/requests/{TOSSED}/items").json() == []
 
 
@@ -152,20 +152,20 @@ def test_tossed_to_filled_without_a_unit_records_none(client, seeded):
     """An inmate without a unit gives the newly Filled request none, recorded."""
     transfer(seeded, None)
     edit(client, TOSSED, date_postmarked="2026-09-20", action="Filled")
-    assert stored(seeded, TOSSED) == ("2026-09-20", "Filled", None, 0)
+    assert stored(seeded, TOSSED) == ("2026-09-20", "Filled", None, True, 0)
 
 
 def test_filled_stays_at_its_recorded_unit(client, seeded):
     """Editing a Filled request after a transfer keeps the unit it recorded."""
     transfer(seeded, "BETA")
     edit(client, FILLED, date_postmarked="2026-08-15", action="Filled")
-    assert stored(seeded, FILLED) == ("2026-08-15", "Filled", "ALPHA", 0)
+    assert stored(seeded, FILLED) == ("2026-08-15", "Filled", "ALPHA", True, 0)
 
 
 def test_tossed_stays_without_a_unit(client, seeded):
     """Editing a Tossed request's postmark leaves it without a unit."""
     edit(client, TOSSED, date_postmarked="2026-09-25", action="Tossed")
-    assert stored(seeded, TOSSED) == ("2026-09-25", "Tossed", "not recorded", 0)
+    assert stored(seeded, TOSSED) == ("2026-09-25", "Tossed", None, False, 0)
 
 
 # --- Books ----------------------------------------------------------------------
@@ -177,12 +177,13 @@ def test_request_with_books_cant_be_tossed(client, seeded):
     response = edit(client, FILLED, date_postmarked="2026-08-30", action="Tossed")
     assert response.status_code == 409
     assert response.json() == {"detail": BOOKS_RECORDED}
-    assert stored(seeded, FILLED) == ("2026-09-01", "Filled", "ALPHA", 1)
+    assert stored(seeded, FILLED) == ("2026-09-01", "Filled", "ALPHA", True, 1)
 
-    client.delete(f"/requests/{FILLED}/items/{item['id']}")
+    deleted = client.delete(f"/requests/{FILLED}/items/{item['id']}")
+    assert deleted.status_code == 204
     response = edit(client, FILLED, date_postmarked="2026-08-30", action="Tossed")
     assert response.status_code == 200
-    assert stored(seeded, FILLED) == ("2026-08-30", "Tossed", "not recorded", 2)
+    assert stored(seeded, FILLED) == ("2026-08-30", "Tossed", None, False, 2)
 
 
 def test_request_with_registered_books_cant_be_tossed(client, seeded):
@@ -198,13 +199,15 @@ def test_request_with_registered_books_cant_be_tossed(client, seeded):
     assert response.status_code == 409
     assert response.json() == {"detail": BOOKS_REGISTERED}
 
-    client.delete(
+    deleted = client.delete(
         f"/requests/{FILLED}/items/{item['id']}", params={"confirm_registered": "true"}
     )
+    assert deleted.status_code == 204
+    assert client.get(f"/requests/{FILLED}/items").json() == []
     response = edit(client, FILLED, **{**FILLED_BODY, "action": "Tossed"})
     assert response.status_code == 409
     assert response.json() == {"detail": BOOKS_REGISTERED}
-    assert stored(seeded, FILLED)[1:3] == ("Filled", "ALPHA")
+    assert stored(seeded, FILLED)[1:4] == ("Filled", "ALPHA", True)
 
 
 def test_request_with_books_can_change_its_postmark(client, seeded):
@@ -215,7 +218,7 @@ def test_request_with_books_can_change_its_postmark(client, seeded):
     response = edit(client, FILLED, date_postmarked="2026-08-30", action="Filled")
     assert response.status_code == 200
     assert response.json()["contents_revision"] == 2
-    assert stored(seeded, FILLED) == ("2026-08-30", "Filled", "ALPHA", 2)
+    assert stored(seeded, FILLED) == ("2026-08-30", "Filled", "ALPHA", True, 2)
     assert len(client.get(f"/requests/{FILLED}/items").json()) == 2
 
 
@@ -271,7 +274,7 @@ def test_book_added_while_tossing_waits_for_the_toss(client, seeded):
     assert tossed.status_code == 200
     assert added.status_code == 409
     assert added.json() == {"detail": "Only filled requests can have books recorded."}
-    assert stored(seeded, FILLED) == ("2026-09-01", "Tossed", "not recorded", 0)
+    assert stored(seeded, FILLED) == ("2026-09-01", "Tossed", None, False, 0)
     with seeded() as session:
         assert session.query(models.PackageItem).count() == 0
 
@@ -401,4 +404,4 @@ def test_validate_warns_of_a_future_postmark_and_the_inmate(client, seeded):
 def test_validate_writes_nothing(client, seeded):
     """Validating an edit doesn't make it."""
     validate(client, FILLED, date_postmarked="2026-08-01", action="Tossed")
-    assert stored(seeded, FILLED) == ("2026-09-01", "Filled", "ALPHA", 0)
+    assert stored(seeded, FILLED) == ("2026-09-01", "Filled", "ALPHA", True, 0)
