@@ -236,8 +236,11 @@ registered on the portal can't be deleted at all (409 "Request has books
 registered on the portal, so it can't be deleted."), even after its books
 are: IBP can't undo a TDCJ registration, and its `registrations` rows stay.
 An unknown request is a 404, a revision that isn't an integer from 0 to
-2^63 - 1 a 422. As after an edit, the request's shipment links
-(`package_shipments`) go at the next rebuild.
+2^63 - 1 a 422. The request's shipment links (`package_shipments`) are
+deleted with it, in the same transaction (their declared `ON DELETE
+CASCADE` needs SQLite's foreign keys, which are off), and a rebuild running
+meanwhile can't bring them back: it copies only links whose request still
+exists.
 
 ## Request addresses
 

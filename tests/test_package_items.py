@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ibp import api, models
 
+from .shipment_helpers import add_shipment
 from .test_upcs import with_check_digit
 
 # Fresh, so the inmate has no entry-age warning.
@@ -534,6 +535,58 @@ def test_delete_request_with_its_books_unknown(client, seeded):
         client.delete("/requests/TEX-00012345-99?contents_revision=0").status_code
         == 404
     )
+
+
+def add_links(seeded, *codes: str) -> None:
+    """Link each request in ``codes`` to a label of its own."""
+    with seeded.begin() as session:
+        for code in codes:
+            _, inmate_id, index = code.split("-")
+            label = add_shipment(session, "2026-10-03T15:00")
+            session.flush()
+            session.add(
+                models.PackageShipment(
+                    inmate_jurisdiction="Texas",
+                    inmate_id=int(inmate_id),
+                    request_index=int(index),
+                    shipment_id=label.id,
+                    basis="reference",
+                )
+            )
+
+
+def linked_requests(seeded) -> list[int]:
+    """The request indexes of inmate 12345 with shipment links."""
+    with seeded() as session:
+        return sorted(
+            session.scalars(
+                sqlalchemy.select(models.PackageShipment.request_index).where(
+                    models.PackageShipment.inmate_id == 12345
+                )
+            )
+        )
+
+
+@pytest.mark.parametrize("with_books", [True, False])
+def test_delete_request_deletes_its_links(client, seeded, with_books):
+    """A deleted request's shipment links go with it, with its books or
+    without; another request's stay."""
+    if with_books:
+        add(client)
+    add_links(seeded, PACKAGE, OTHER_PACKAGE)
+    query = f"?contents_revision={contents_revision(seeded)}" if with_books else ""
+    assert client.delete(f"/requests/{PACKAGE}{query}").status_code == 204
+    assert linked_requests(seeded) == [2]
+
+
+@pytest.mark.parametrize("with_revision", [True, False])
+def test_refused_delete_keeps_links(client, seeded, with_revision):
+    """A refused delete leaves the request's links alone."""
+    add(client)
+    add_links(seeded, PACKAGE)
+    query = "?contents_revision=0" if with_revision else ""
+    assert client.delete(f"/requests/{PACKAGE}{query}").status_code == 409
+    assert linked_requests(seeded) == [0]
 
 
 # --- Registration queue ------------------------------------------------------

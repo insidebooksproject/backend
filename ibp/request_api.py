@@ -139,7 +139,8 @@ async def delete_request(
     is deleted. Either way, a request with any book ever registered on the
     portal (409, even after the items are deleted) can't be deleted: IBP
     can't undo a TDCJ registration. The refusals are ``books_conflict``'s,
-    the registration first.
+    the registration first. A deleted request's shipment links
+    (``package_shipments``) are deleted with it.
 
     Concurrency: the transaction's first statement is a write conditional on
     the same checks (the books' delete, or without ``contents_revision`` the
@@ -190,6 +191,19 @@ async def delete_request(
             raise await books_conflict(
                 session, key, "deleted", shown=contents_revision is not None
             )
+        # Its shipment links go with it: their ON DELETE CASCADE needs SQLite's
+        # foreign keys, which are off. A link rebuild can't bring them back:
+        # it copies only links whose request still exists, under the write
+        # lock (``shipment_links.write_links``).
+        await session.execute(
+            sqlalchemy.delete(models.PackageShipment)
+            .where(
+                models.PackageShipment.inmate_jurisdiction == key.jurisdiction,
+                models.PackageShipment.inmate_id == key.inmate_id,
+                models.PackageShipment.request_index == key.index,
+            )
+            .execution_options(synchronize_session=False)
+        )
         logger.debug("deleted request")
 
 
