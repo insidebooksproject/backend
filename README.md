@@ -369,10 +369,12 @@ A label with no unit (a county jail, an ICE center, another state's prison,
 a home) gets a facility key from its delivery address (`ibp/facilities.py`):
 the first 16 hex digits of a sha256 of its 5-digit ZIP and either its P.O.
 box number (on either street line; a box wins over a street) or its house
-number and street words, spelled one way with the directionals, the type
-suffix and any trailing `Apt 4` or `#2` dropped (`264 FM 3478` and
-`264 FM 3478 RD` are one key, as are `1604 S. First St.` and `1604 South
-First Street`); failing both, its street lines as text. A label without a
+number and street words, spelled one way with any trailing `Apt 4` or `#2`
+dropped (`1604 S. First St.` and `1604 South First Street` are one key);
+failing both, its street lines as text. Directionals and the type suffix
+are kept: `100 N Main St` and `100 S Main St` can be a jail and a home, so
+they are two keys, and so are `264 FM 3478` and `264 FM 3478 RD` (asked
+about twice rather than ever merging two places). A label without a
 valid ZIP has no key. The name and company lines never take part: they
 sometimes hold a person's name. The key is recomputed whenever the sync
 reads the label, like its unit, so a label that later gets a unit loses its

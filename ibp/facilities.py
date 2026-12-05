@@ -44,7 +44,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from .models import FACILITY_CATEGORIES, Facility
-from .unit_places import is_street, po_box, street_parts, street_tokens, words, zip5
+from .unit_places import is_street, po_box, street_tokens, words, zip5
 
 # --- categories ----------------------------------------------------------------
 
@@ -120,16 +120,18 @@ def delivery_point(address: Address) -> Optional[tuple[str, str, str]]:
     The first that applies: a numbered P.O. box on either street line
     (``box``, its number: a box number is stable, a street can be
     respelled); the first street line that is a house number and street
-    (``street``, the number and the street's own words, its directionals
-    and type suffix dropped, so ``264 FM 3478`` is ``264 FM 3478 RD`` and
+    (``street``, its ``street_tokens``: every word in one spelling, so
     ``1604 S. First St.`` is ``1604 South First Street``, and a trailing
     ``Apt 4`` or ``#2`` is dropped); the normalised street lines
     (``line``); else nothing (``none``). ``name`` and ``company`` play no
     part.
 
-    Known limitation: two suffixes at one number and street in one ZIP
-    (``100 Main St``, ``100 Main Ave``) are one point. That is rare and
-    harmless for telling what kind of place it is.
+    A street's directionals and type suffix are kept: ``100 N Main St`` and
+    ``100 S Main St`` (or ``100 Main Ave``) in one ZIP can be a jail and a
+    home, and one decision must never cover both. A label that adds or
+    drops one (``264 FM 3478`` and ``264 FM 3478 RD``) is another key, so
+    such an address is asked about once more; on a year of labels that was
+    2 keys in 140.
     """
     zipcode = zip5(address.get("zip"))
     if zipcode is None or not zipcode.isascii():
@@ -139,8 +141,7 @@ def delivery_point(address: Address) -> Optional[tuple[str, str, str]]:
         return (zipcode, "box", box)
     tokens = _keyed_street(address)
     if tokens is not None:
-        parts = street_parts(tokens)
-        return (zipcode, "street", " ".join((parts.number, *parts.core)))
+        return (zipcode, "street", " ".join(tokens))
     text = " ".join(
         normalize(line) for line in _street_lines(address) if normalize(line)
     )

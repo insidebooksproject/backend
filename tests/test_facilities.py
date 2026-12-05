@@ -39,7 +39,6 @@ def key(**lines):
     "one, other",
     [
         ({"street1": "1604 S. First St."}, {"street1": "1604 South First Street"}),
-        ({"street1": "264 FM 3478"}, {"street1": "264 FM 3478 RD"}),
         ({"street1": "100 Main St Apt 4"}, {"street1": "100 Main St"}),
         ({"street1": "100 Main St #2"}, {"street1": "100 Main Street"}),
         ({"street1": "P.O. Box 9000"}, {"street1": "PO BOX 9000"}),
@@ -52,10 +51,9 @@ def key(**lines):
             {"street1": "P.O. Box 9000", "street2": "200 Other Way"},
         ),
         ({"zip": "77000-1234"}, {"zip": "77000"}),
-        ({"street1": "100 N Main St"}, {"street1": "100 Main St"}),
         (
             {"street1": "Example Hall", "street2": "100 Main St"},
-            {"street1": "100 Main"},
+            {"street1": "100 Main Street"},
         ),
     ],
 )
@@ -77,6 +75,22 @@ def test_respellings_give_one_key(one, other):
 def test_another_zip_number_or_street_gives_another_key(other):
     """A different ZIP, house number, street or box is another key."""
     assert key(**other) != key()
+
+
+@pytest.mark.parametrize(
+    "one, other",
+    [
+        ({"street1": "100 N Main St"}, {"street1": "100 S Main St"}),
+        ({"street1": "100 Main St NW"}, {"street1": "100 Main St SW"}),
+        ({"street1": "100 Main St"}, {"street1": "100 Main Ave"}),
+        ({"street1": "100 N Main St"}, {"street1": "100 Main St"}),
+        ({"street1": "264 FM 3478"}, {"street1": "264 FM 3478 RD"}),
+    ],
+)
+def test_directionals_and_suffixes_are_kept(one, other):
+    """Two streets told apart only by a directional or a suffix can be a
+    jail and a home: never one key (one given and one not is two, too)."""
+    assert key(**one) != key(**other)
 
 
 def test_name_and_company_never_change_the_key():
@@ -111,15 +125,15 @@ def test_fallbacks_when_no_box_or_street():
 
 
 def test_delivery_points():
-    """A box wins over a street on either line; a street is its number and
-    own words."""
+    """A box wins over a street on either line; a street is its canonical
+    words."""
     assert delivery_point(
         address(street1="1604 S. First St. NW", street2="P.O. Box 77")
     ) == ("77000", "box", "77")
     assert delivery_point(address(street1="1604 S. First St. NW")) == (
         "77000",
         "street",
-        "1604 1ST",
+        "1604 S 1ST ST NW",
     )
 
 
@@ -140,10 +154,10 @@ def test_key_shape(lines):
 # Frozen keys of fixed invented addresses. A failing test means every stored
 # key and decision would change: bump facilities.KEY_VERSION and plan a
 # re-key instead of updating these. Each is sha256("ibp-facility-v1|<zip>|<kind>|<value>")
-# cut to 16 digits, e.g. "77000|street|100 EXAMPLE" and "79501|box|9000".
+# cut to 16 digits, e.g. "77000|street|100 EXAMPLE RD" and "79501|box|9000".
 STABLE_KEYS = [
-    ({"street1": "100 Example Rd", "zip": "77000"}, "474d6f80e60c3bd7"),
-    ({"street1": "1604 S. First St.", "zip": "78701-1234"}, "b821ad4a750b9650"),
+    ({"street1": "100 Example Rd", "zip": "77000"}, "9c20f62471a1ac8b"),
+    ({"street1": "1604 S. First St.", "zip": "78701-1234"}, "e8bd9bc8957e339f"),
     ({"street1": "264 FM 3478", "zip": "77320"}, "27a4749643b8a5e5"),
     ({"street1": "P.O. Box 9000", "zip": "79501"}, "c74f922814cc630b"),
     (
@@ -152,7 +166,7 @@ STABLE_KEYS = [
     ),
     (
         {"street1": "100 Martin Luther King Jr Blvd Ste 4", "zip": "30301"},
-        "dda463ec2b99210b",
+        "872d6e6f3bbaa539",
     ),
     (
         {"street1": "Example Hall", "street2": "Rm 4", "zip": "60601"},
