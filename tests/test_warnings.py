@@ -45,10 +45,11 @@ def _days_ago(days):
 
 
 def _inmate_with_requests(*requests):
+    """An inmate with requests (action, postmark), indexed from 0 in order."""
     return SimpleNamespace(
         requests=[
-            SimpleNamespace(action=action, date_postmarked=postmarked)
-            for action, postmarked in requests
+            SimpleNamespace(index=index, action=action, date_postmarked=postmarked)
+            for index, (action, postmarked) in enumerate(requests)
         ]
     )
 
@@ -104,3 +105,73 @@ def test_past_postmark_before_last_filled_keeps_its_warning():
     assert result == {
         "postmarkdate": "There is a request with a postmark after this one."
     }
+
+
+def test_edited_request_is_not_compared_with_itself():
+    """An edit leaves the request being edited out of the comparison."""
+    inmate_ = _inmate_with_requests(("Filled", _days_ago(10)))
+    assert not warnings.request(inmate_, _days_ago(10), editing=0)
+    assert not warnings.request(inmate_, _days_ago(12), editing=0)
+
+
+def test_edited_request_is_compared_with_the_others():
+    """An edit still warns against the filled requests recorded before it."""
+    inmate_ = _inmate_with_requests(
+        ("Filled", _days_ago(40)), ("Filled", _days_ago(10)), ("Tossed", _days_ago(5))
+    )
+    result = warnings.request(inmate_, _days_ago(30), editing=1)
+    assert result == {"postmarkdate": "Only 10 days since last postmark."}
+    result = warnings.request(inmate_, _days_ago(45), editing=1)
+    assert result == {
+        "postmarkdate": "There is a request with a postmark after this one."
+    }
+
+
+def test_edited_request_is_not_compared_with_later_ones():
+    """An edit isn't compared with a request recorded after it, so fixing an
+    older request doesn't always warn that a later postmark exists."""
+    inmate_ = _inmate_with_requests(
+        ("Filled", _days_ago(40)), ("Filled", _days_ago(10)), ("Filled", _days_ago(5))
+    )
+    assert not warnings.request(inmate_, _days_ago(41), editing=0)
+    assert not warnings.request(inmate_, _days_ago(7), editing=0)
+    result = warnings.request(inmate_, _days_ago(38), editing=1)
+    assert result == {"postmarkdate": "Only 2 days since last postmark."}
+
+
+def test_edit_keeps_the_future_postmark_warning():
+    """An edit to a future postmark warns as a new request does."""
+    inmate_ = _inmate_with_requests(("Filled", _days_ago(10)))
+    result = warnings.request(inmate_, _days_ago(-1), editing=0)
+    assert result == {"postmarkdate": FUTURE_POSTMARK}
+
+
+def test_edit_warns_of_a_postmark_after_processing():
+    """An edit's postmark after the processed date it gives is warned about,
+    before the spacing checks; on or before that day it isn't."""
+    inmate_ = _inmate_with_requests(
+        ("Filled", _days_ago(40)), ("Filled", _days_ago(10))
+    )
+    result = warnings.request(inmate_, _days_ago(5), editing=1, processed=_days_ago(8))
+    assert result == {
+        "postmarkdate": "The postmark date is after the request was processed "
+        f"({_days_ago(8).isoformat()})."
+    }
+    result = warnings.request(inmate_, _days_ago(8), editing=1, processed=_days_ago(8))
+    assert result == {"postmarkdate": "Only 32 days since last postmark."}
+
+
+def test_edit_future_postmark_says_future_not_processed():
+    """A future postmark is after any processed date too; the future warning
+    is the more specific one."""
+    inmate_ = _inmate_with_requests(("Filled", _days_ago(10)))
+    result = warnings.request(
+        inmate_, _days_ago(-1), editing=0, processed=_days_ago(10)
+    )
+    assert result == {"postmarkdate": FUTURE_POSTMARK}
+
+
+def test_new_request_has_no_processed_check():
+    """Creation passes no processed date, so its warnings are unchanged."""
+    inmate_ = _inmate_with_requests(("Filled", _days_ago(100)))
+    assert not warnings.request(inmate_, _days_ago(5))
