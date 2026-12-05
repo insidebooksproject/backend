@@ -144,8 +144,9 @@ def test_a_label_belongs_to_its_local_purchase_month(api_db, reader):
 
 
 def test_only_mailed_labels_count(api_db, reader):
-    """A scan by event, status or flag counts, refunded or not; a label
-    refunded unscanned or never scanned is set aside."""
+    """A scan by event, status or flag counts, with a refund asked for or
+    rejected too; a label refunded (scanned or not) or never scanned is set
+    aside."""
     with api_db() as session:
         mailed(
             session,
@@ -162,6 +163,8 @@ def test_only_mailed_labels_count(api_db, reader):
             cost_cents=502,
         )
         mailed(session, "2026-11-02T18:00", refund_status="refunded", cost_cents=503)
+        mailed(session, "2026-11-02T18:00", refund_status="submitted", cost_cents=504)
+        mailed(session, "2026-11-02T18:00", refund_status="rejected", cost_cents=505)
         for refund, cost in (("submitted", 300), ("refunded", 310), (None, 200)):
             add_shipment(
                 session,
@@ -173,9 +176,10 @@ def test_only_mailed_labels_count(api_db, reader):
             )
         session.commit()
     found = digest(reader)
-    assert ints(found["mailed"]) == (3, 480, 1506)
+    assert ints(found["mailed"]) == (4, 640, 2012)
     assert found["not_counted"] == {
         "refunded_unscanned": {"labels": 2, "postage_cents": 610},
+        "refunded_scanned": {"labels": 1, "postage_cents": 503},
         "unscanned": {"labels": 1, "postage_cents": 200},
         "unscanned_recent": 0,
     }
@@ -651,9 +655,10 @@ def test_invariants_hold_on_random_labels(api_db, reader, seed):
         found = digest(reader, month)
         check_invariants(found, month)
         not_counted = found["not_counted"]
-        assert found["mailed"]["packages"] + not_counted["refunded_unscanned"][
-            "labels"
-        ] + not_counted["unscanned"]["labels"] == per_month.get(str(month), 0)
+        assert found["mailed"]["packages"] + sum(
+            not_counted[name]["labels"]
+            for name in ("refunded_unscanned", "refunded_scanned", "unscanned")
+        ) == per_month.get(str(month), 0)
         text = json.dumps(found)
         assert not any(key in text for key in (*FACILITY_ROWS, ROWLESS_KEY))
         names = {entry["name"] for entry in found["returns"]["by_facility"]}

@@ -15,12 +15,13 @@ Everything is loaded once and every figure computed from that in memory.
 The definitions (dates are local, ``clock.TIMEZONE``):
 
 - A label belongs to the month of its local purchase date.
-- Mailed: USPS handled it (``shipment_links.is_scanned``), a label refunded
-  after a scan included. Not counted: ``refunded_unscanned`` (a refund asked
-  for and never scanned, ``never_mailed``) and ``unscanned`` (never scanned,
-  no refund asked); ``unscanned_recent`` is the part of ``unscanned`` bought
-  less than ``FRESH_BOX`` ago, which may still be scanned. A month is
-  ``complete`` once it has ended and has none.
+- Mailed: USPS handled it and its postage was not refunded
+  (``shipment_links.postage_kept``). Not counted: ``refunded_unscanned`` (a
+  refund asked for and never scanned, ``never_mailed``),
+  ``refunded_scanned`` (scanned, but its postage refunded all the same) and
+  ``unscanned`` (never scanned, no refund asked); ``unscanned_recent`` is
+  the part of ``unscanned`` bought less than ``FRESH_BOX`` ago, which may
+  still be scanned. A month is ``complete`` once it has ended and has none.
 - Weight is each label's ``weight_oz`` rounded to tenths of an ounce, then
   added up; postage is in cents. No weight or postage counts as 0 (and in
   ``data_quality``). Sums are exact integers, so the lines add up to the
@@ -71,7 +72,7 @@ from . import clock, models
 from .db import build_sync_engine
 from .facilities import INSTITUTIONS, LINE_OF, LINES, UNDECIDED
 from .facility_registry import Parser, stamp
-from .shipment_links import FRESH_BOX, is_scanned, local_date, never_mailed
+from .shipment_links import FRESH_BOX, local_date, never_mailed, postage_kept
 from .shipment_sync import describe_failure
 from .shipping_amounts import TENTHS_PER_POUND, Totals, rounded, signed
 from .unit_places import display_name
@@ -319,7 +320,7 @@ def mailed_tally(labels: Iterable[models.Shipment]) -> Tally:
     """The tally of the mailed ones of ``labels``."""
     tally = Tally()
     for shipment in labels:
-        if is_scanned(shipment):
+        if postage_kept(shipment):
             tally.add(shipment)
     return tally
 
@@ -333,7 +334,7 @@ class MonthFigures:
     parts: dict[tuple[str, str], Totals] = dataclasses.field(default_factory=dict)
     undecided_keys: set[str] = dataclasses.field(default_factory=set)
     box_ids: set[int] = dataclasses.field(default_factory=set)
-    # refunded_unscanned, unscanned, unscanned_recent
+    # refunded_unscanned, refunded_scanned, unscanned, unscanned_recent
     not_counted: dict[str, Totals] = dataclasses.field(default_factory=dict)
     quality: Counter[str] = dataclasses.field(default_factory=Counter)
 
@@ -355,6 +356,8 @@ def count_unmailed(
     """Count a label that was not mailed where it belongs."""
     if never_mailed(shipment):
         names = ["refunded_unscanned"]
+    elif shipment.refund_status == "refunded":
+        names = ["refunded_scanned"]
     else:
         names = ["unscanned"]
         if now - shipment.purchased_at < FRESH_BOX:
@@ -372,7 +375,7 @@ def month_figures(
     why they don't count."""
     figures = MonthFigures()
     for shipment in labels:
-        if not is_scanned(shipment):
+        if not postage_kept(shipment):
             count_unmailed(figures, shipment, now)
             continue
         figures.mailed.add(shipment)
@@ -470,6 +473,7 @@ def not_counted_json(figures: MonthFigures) -> dict[str, Any]:
 
     return {
         "refunded_unscanned": labels("refunded_unscanned"),
+        "refunded_scanned": labels("refunded_scanned"),
         "unscanned": labels("unscanned"),
         "unscanned_recent": found.get("unscanned_recent", Totals()).packages,
     }

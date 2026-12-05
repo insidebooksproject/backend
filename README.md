@@ -435,11 +435,13 @@ line on stderr. The definitions (dates local):
 
 - A label belongs to the month of its purchase date.
 - Mailed: USPS was seen handling it (`ever_scanned`, or a scanned status or
-  event), refunded or not. Left out, under `not_counted`: a label refunded
-  (or with a refund asked for) and never scanned, and one never scanned
-  with no refund; `unscanned_recent` is the part of the latter bought under
-  7 days ago, which may still be scanned. The month is `complete` once it
-  has ended and that is 0.
+  event) and its postage was not refunded. Left out, under `not_counted`: a
+  label refunded (or with a refund asked for) and never scanned
+  (`refunded_unscanned`), one scanned but refunded all the same
+  (`refunded_scanned`: its postage came back), and one never scanned with
+  no refund (`unscanned`); `unscanned_recent` is the part of the latter
+  bought under 7 days before the run, which may still be scanned. The month
+  is `complete` once it has ended and that is 0.
 - Each label's weight is rounded to tenths of an ounce, then added up;
   postage is in cents. A label with no weight or postage adds 0 and is
   counted in `data_quality`. Every sum is an exact integer
@@ -503,6 +505,7 @@ The document, with each amount shown as `{...}` (invented figures):
   "year_to_date": {"from": "2026-01-01", "through": "2026-11-30", "mailed": {...},
                    "shipping_sessions": {"count": 7, "avg_packages": "3.3", "avg_lb": "10.8"}},
   "not_counted": {"refunded_unscanned": {"labels": 1, "postage_cents": 610},
+                  "refunded_scanned": {"labels": 0, "postage_cents": 0},
                   "unscanned": {"labels": 0, "postage_cents": 0}, "unscanned_recent": 0},
   "data_quality": {"labels_without_weight": 1, "labels_without_postage": 0}
 }

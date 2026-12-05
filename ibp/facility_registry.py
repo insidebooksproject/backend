@@ -58,7 +58,7 @@ from .facilities import (
     facility_key,
 )
 from .label_reading import SHIPMENT_ID, Malformed, as_text, mapping
-from .shipment_links import is_scanned, local_date
+from .shipment_links import local_date, postage_kept
 from .shipment_sync import MissingKey, build_sessions, describe_failure, read_key
 from .shipping_amounts import Totals
 
@@ -239,10 +239,11 @@ def representative(labels: list[models.Shipment]) -> Optional[str]:
 
 
 def mailed(labels: Iterable[models.Shipment]) -> Totals:
-    """Packages, weight and postage of the labels USPS handled."""
+    """Packages, weight and postage of the labels mailed, as the digest
+    counts them (``postage_kept``)."""
     totals = Totals()
     for shipment in labels:
-        if is_scanned(shipment):
+        if postage_kept(shipment):
             totals.add(shipment.weight_oz, shipment.cost_cents)
     return totals
 
