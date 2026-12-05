@@ -86,6 +86,32 @@ def test_matches_station_book_by_isbn(client, seeded):
     assert contents_revision(seeded) == revision
 
 
+def test_match_keeps_request_from_delete_with_its_books(client, seeded):
+    """A match leaves contents_revision as it was, but its registration still
+    stops a delete with the books shown before it."""
+    add(client)
+    revision = contents_revision(seeded)
+    assert report(client).status_code == 201
+    assert contents_revision(seeded) == revision
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Request has books registered on the portal, so it can't be deleted."
+    }
+    assert len(client.get(ITEMS_URL).json()) == 1
+
+
+def test_delete_with_its_books_then_report(client, seeded):
+    """A report after the request went with its books is a 404."""
+    add(client)
+    revision = contents_revision(seeded)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 204
+    response = report(client)
+    assert response.status_code == 404
+    assert registrations(seeded) == []
+
+
 def test_matched_book_takes_submitted_text(client, seeded):
     """A title changed at the portal is what the book now says (an edit)."""
     recorded = add(client)
