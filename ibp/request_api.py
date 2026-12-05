@@ -276,7 +276,8 @@ async def update_request(
     becomes Filled is also processed today (``processed_after_edit``); no
     other edit changes the processed date. A Filled request with
     books can't become Tossed, under the same rules as ``delete_request``
-    (409: books recorded, or any ever registered on the portal). Saving the
+    without a ``contents_revision`` (409: books recorded, or any ever
+    registered on the portal). Saving the
     values it has changes nothing. ``contents_revision`` doesn't change: the
     package's books don't.
 
