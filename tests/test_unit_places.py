@@ -226,14 +226,20 @@ RESPELLED = [
         ("100 N Main St", "100 S Main St", False),
         ("100 Main St", "101 Main St", False),
         ("100 Main St N", "100 MAIN ST S", False),
+        ("3899 TX-98", "3899 STATE HIGHWAY 98", True),
+        ("100 SH 21", "100 TX HWY 21", True),
+        ("100 Texas 36", "100 State Hwy. 36", True),
+        ("100 TX-98", "100 FM 98", False),
+        ("100 TX-98", "100 TX-99", False),
         ("100 FM 1", "100 FM 1 SPUR", None),
         ("100 Main St", "PO Box 100", None),
         ("100 Main St", None, None),
     ],
 )
 def test_same_street(ours, theirs, same):
-    """USPS's respelling is the same street; another street, number,
-    directional or suffix is not; more street words can't be told."""
+    """USPS's respelling is the same street, a state highway's spellings
+    too; another street, number, directional or suffix is not; more street
+    words can't be told."""
     from ibp.unit_places import same_street  # pylint: disable=import-outside-toplevel
 
     assert same_street(ours, theirs) is same

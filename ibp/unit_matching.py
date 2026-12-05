@@ -10,6 +10,7 @@ from typing import Any, NamedTuple, Optional
 
 from . import models
 from .unit_places import (
+    FACILITY_WORDS,
     Places,
     UnitKey,
     display_name,
@@ -17,6 +18,8 @@ from .unit_places import (
     same_street,
     squeeze,
     street_tokens,
+    within,
+    words,
     zip5,
 )
 
@@ -59,6 +62,10 @@ class UnitMatcher:
             list
         )
         self._by_box: dict[tuple[str, str], set[UnitKey]] = defaultdict(set)
+        # Display names that can be found inside a longer line: (words,
+        # unit, ZIP), for units with a ZIP and a name word that isn't a
+        # facility word (``Beto Unit``).
+        self._display: list[tuple[tuple[str, ...], UnitKey, str]] = []
         for unit in units:
             key = (unit.jurisdiction, unit.name)
             self._by_tag[(unit.jurisdiction, unit.name.upper())] = key
@@ -67,6 +74,9 @@ class UnitMatcher:
                 self._by_name[name].append((*key, zipcode))
             if zipcode is None:
                 continue
+            shown = tuple(words(display_name(unit)))
+            if set(shown) - FACILITY_WORDS:
+                self._display.append((shown, key, zipcode))
             for line in (unit.street1, unit.street2):
                 tokens = street_tokens(line)
                 if tokens:
@@ -147,6 +157,14 @@ class UnitMatcher:
           it but is the same as no other place's (also when several places
           share the number and the street matches none of them).
 
+        With no line that is a name, a line holding a display name among
+        other words
+        (``C/O Beto Unit``, ``Attn: Library, Beto Unit``) names that unit
+        too, but more weakly: only a unit in the label's ZIP, the longest
+        name a line holds (``Patrick L. O'Daniel Unit``, not ``Daniel
+        Unit``), and only if it gives a place as above without a conflict;
+        otherwise the label is matched as if it named nothing.
+
         Without a name the address must say where the label went: the
         units whose street (or box) is the same must be of one place; with
         none, units whose street can't be told count only if every unit at
@@ -170,6 +188,11 @@ class UnitMatcher:
         places = self._places
         unique = len({places.representative(u) for u in evidence.at_number}) == 1
         if not named:
+            held = places.one_place(self._held_names(address, zipcode))
+            if held is not None:
+                found = self._named_place(held, evidence)
+                if found.unit is not None:
+                    return found
             if evidence.confirmed:
                 return Destination(places.one_place(evidence.confirmed))
             return Destination(places.one_place(evidence.undecided) if unique else None)
@@ -181,6 +204,29 @@ class UnitMatcher:
         if place is None:
             return self._ambiguous_name(named, evidence)
         return self._named_place(place, evidence)
+
+    def _held_names(
+        self, address: dict[str, Any], zipcode: Optional[str]
+    ) -> set[UnitKey]:
+        """Units in ``zipcode`` whose display name a ``street1``,
+        ``street2`` or ``company`` line holds as a run of its words and is
+        the longest such name of that line, in any ZIP (see ``locate``)."""
+        if zipcode is None:
+            return set()
+        held: set[UnitKey] = set()
+        for field in ("street1", "street2", "company"):
+            line = tuple(words(address.get(field)))
+            found = [entry for entry in self._display if within(entry[0], line)]
+            held.update(
+                unit
+                for name, unit, unit_zip in found
+                if unit_zip == zipcode
+                and not any(
+                    len(other) > len(name) and within(name, other)
+                    for other, _, _ in found
+                )
+            )
+        return held
 
     def _named_place(self, place: UnitKey, evidence: AddressEvidence) -> Destination:
         """The destination when the name gives ``place`` (see ``locate``)."""

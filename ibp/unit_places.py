@@ -370,11 +370,35 @@ def street_parts(tokens: list[str]) -> StreetParts:
     return StreetParts(tokens[0], lead, tuple(rest), suffix, trail)
 
 
-def _within(short: tuple[str, ...], long: tuple[str, ...]) -> bool:
+def within(short: tuple[str, ...], long: tuple[str, ...]) -> bool:
     """Whether ``short`` is a run of consecutive words of ``long``."""
     return any(
         long[i : i + len(short)] == short for i in range(len(long) - len(short) + 1)
     )
+
+
+# A Texas state highway's spellings before its number (``TX-98``, ``Texas
+# 36``, ``State Highway 98``, ``SH 98``, ``TX Hwy 98``), longest first.
+_STATE_HIGHWAY = (
+    ("STATE", "HWY"),
+    ("TX", "HWY"),
+    ("TEXAS", "HWY"),
+    ("TX",),
+    ("TEXAS",),
+    ("SH",),
+)
+
+
+def _road(core: tuple[str, ...]) -> tuple[str, ...]:
+    """A street's own words with a state highway spelled ``SH``.
+
+    Only for comparing two lines (``same_street``): ``street_tokens`` keeps
+    the label's spelling, since a facility key is a hash of it."""
+    for spelling in _STATE_HIGHWAY:
+        rest = core[len(spelling) :]
+        if core[: len(spelling)] == spelling and rest and rest[0].isdigit():
+            return ("SH", *rest)
+    return core
 
 
 def same_street(first: Optional[str], second: Optional[str]) -> Optional[bool]:
@@ -382,8 +406,9 @@ def same_street(first: Optional[str], second: Optional[str]) -> Optional[bool]:
     street: True if normalisation shows they are, False if it shows they
     are not, None if it can't tell.
 
-    Lines are compared by ``street_parts``. Different numbers, or street
-    words neither contained in the other, are different. The same street
+    Lines are compared by ``street_parts``, a Texas state highway spelled
+    one way (``3899 TX-98`` / ``3899 STATE HIGHWAY 98``). Different
+    numbers, or street words neither contained in the other, are different. The same street
     words are the same street unless both lines give a directional or
     suffix and they differ (``100 Main St`` / ``100 Main Ave``); one line
     adding or dropping one is the same (``264 FM 3478`` / ``264 FM 3478
@@ -397,8 +422,9 @@ def same_street(first: Optional[str], second: Optional[str]) -> Optional[bool]:
     one, other = street_parts(first_tokens), street_parts(second_tokens)
     if one.number != other.number:
         return False
-    if one.core != other.core:
-        if _within(one.core, other.core) or _within(other.core, one.core):
+    one_core, other_core = _road(one.core), _road(other.core)
+    if one_core != other_core:
+        if within(one_core, other_core) or within(other_core, one_core):
             return None
         return False
     for mine, theirs in (
