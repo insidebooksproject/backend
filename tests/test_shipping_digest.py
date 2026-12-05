@@ -592,6 +592,45 @@ def test_returns_count_in_the_month_they_came_back(api_db, reader):
     assert digest(reader, DECEMBER)["returns"]["unnamed"] == 1
 
 
+def test_returns_tell_apart_institutions_of_one_name(api_db, reader):
+    """Two jails of one name in two towns are two entries, each with its
+    town; two keys of one jail (a box and a street) are one."""
+    back = (("2026-11-20T15:00", "return_to_sender"),)
+    with api_db() as session:
+        for key, city, state in (
+            ("00000000000000d1", "SAMPLEVILLE", "TX"),
+            ("00000000000000d2", "SAMPLEVILLE", "TX"),
+            ("00000000000000d3", "OTHERTON", "NM"),
+        ):
+            add_facility(
+                session,
+                key,
+                "county_jail",
+                facility_name="Lincoln County Jail",
+                city=city,
+                state=state,
+            )
+            mailed(session, "2026-11-02T18:00", facility_key=key, events=back)
+        add_facility(session, "00000000000000d4", "ice", facility_name="Example Center")
+        mailed(
+            session, "2026-11-02T18:00", facility_key="00000000000000d4", events=back
+        )
+        session.commit()
+    assert digest(reader)["returns"]["by_facility"] == [
+        {
+            "name": "Lincoln County Jail (Sampleville, TX)",
+            "line": "county_jail",
+            "returns": 2,
+        },
+        {"name": "Example Center", "line": "ice", "returns": 1},
+        {
+            "name": "Lincoln County Jail (Otherton, NM)",
+            "line": "county_jail",
+            "returns": 1,
+        },
+    ]
+
+
 # --- invariants on random data -----------------------------------------------------
 
 

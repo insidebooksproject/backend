@@ -48,6 +48,9 @@ The definitions (dates are local, ``clock.TIMEZONE``):
   stay in their own month's mailed figures. Each is named by its unit's
   display name (else the unit's name) or its institution's
   ``facility_name``; a private, undecided or unkeyed one is unnamed.
+  Institutions are told apart by name, city and state (two keys of one jail
+  are one entry), and a name two of them share is followed by its city and
+  state.
 - The previous month's figures and the year to date (January 1 to the
   month's last day) are the mailed figures, defined the same way.
 
@@ -286,23 +289,40 @@ def destination(
     return line, TDCJ_PART[shipment.kind] if line == "tdcj" else ""
 
 
-def return_place(
-    shipment: models.Shipment, stored: Stored
-) -> Optional[tuple[str, str]]:
-    """A returned label's (line, name): its unit's display name (else its
-    name), or its institution's name; None if it has neither."""
+class Place(NamedTuple):
+    """Where a returned label went: its line, its name and, for an
+    institution, its city and state (told apart by all four)."""
+
+    line: str
+    name: str
+    city: Optional[str] = None
+    state: Optional[str] = None
+
+    def town(self) -> str:
+        """``City, ST`` (what is known of it), or ``""``."""
+        city = self.city.title() if self.city else None
+        return ", ".join(part for part in (city, self.state) if part)
+
+
+def return_place(shipment: models.Shipment, stored: Stored) -> Optional[Place]:
+    """Where a returned label went: its unit's display name (else its
+    name), or its institution's name and town; None if it has neither."""
     if shipment.unit_jurisdiction is not None and shipment.unit_name is not None:
         unit = stored.units.get((shipment.unit_jurisdiction, shipment.unit_name))
         name = (unit and display_name(unit)) or shipment.unit_name
-        line = UNIT_LINE[shipment.unit_jurisdiction]
-        return line, name
+        return Place(UNIT_LINE[shipment.unit_jurisdiction], name)
     facility = stored.facilities.get(shipment.facility_key or "")
     if (
         facility is not None
         and facility.category in INSTITUTIONS
         and facility.facility_name
     ):
-        return LINE_OF[facility.category], facility.facility_name
+        return Place(
+            LINE_OF[facility.category],
+            facility.facility_name,
+            facility.city,
+            facility.state,
+        )
     return None
 
 
@@ -451,7 +471,7 @@ def lines_json(figures: MonthFigures, people: People) -> dict[str, Any]:
 def returns_json(stored: Stored) -> dict[str, Any]:
     """The ``returns`` block: the month's returns, by facility."""
     totals = Totals()
-    named: Counter[tuple[str, str]] = Counter()
+    named: Counter[Place] = Counter()
     unnamed = 0
     for shipment in stored.returned:
         totals.add(shipment.weight_oz, shipment.cost_cents)
@@ -460,12 +480,24 @@ def returns_json(stored: Stored) -> dict[str, Any]:
             unnamed += 1
         else:
             named[place] += 1
-    ranked = sorted(named.items(), key=lambda item: (-item[1], item[0][1], item[0][0]))
+    # A name two places of one line share is followed by each one's town.
+    shared = Counter((place.line, place.name) for place in named)
+
+    def shown(place: Place) -> str:
+        town = place.town()
+        if shared[place.line, place.name] > 1 and town:
+            return f"{place.name} ({town})"
+        return place.name
+
+    ranked = sorted(
+        ((shown(place), place.line, count) for place, count in named.items()),
+        key=lambda item: (-item[2], item[0], item[1]),
+    )
     return {
         **totals.amount(),
         "by_facility": [
             {"name": name, "line": line, "returns": count}
-            for (line, name), count in ranked
+            for name, line, count in ranked
         ],
         "unnamed": unnamed,
     }

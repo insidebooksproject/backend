@@ -470,7 +470,9 @@ line on stderr. The definitions (dates local):
   that took a package and then refused it). They stay in their own month's
   mailed figures. Each is named by its unit's display name (else the
   unit's name) or its institution's name; a private, undecided or unkeyed
-  one is counted as `unnamed`.
+  one is counted as `unnamed`. Institutions are grouped by name, city and
+  state, so two keys of one jail are one entry, and a name two of them
+  share is followed by its town (`Lincoln County Jail (Sampleville, TX)`).
 - `previous_month` and `year_to_date` (January 1 to the month's last day)
   are the mailed figures, worked out the same way; `change` is this month
   minus the previous one, signed (`"+12"`, `"-3.4"`; `"0.00"` when equal).
