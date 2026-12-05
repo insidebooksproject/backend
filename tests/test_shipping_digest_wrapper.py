@@ -2,6 +2,7 @@
 
 # pylint: disable=redefined-outer-name
 
+import datetime
 import importlib.machinery
 import importlib.util
 import re
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from ibp import facilities, facility_registry, models, shipping_digest
+from ibp import clock, facilities, facility_registry, models, shipping_digest
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 SCRIPT = SCRIPTS / "shipping-digest" / "ibp-shipping-digest"
@@ -326,6 +327,37 @@ def test_a_held_lock_exits_75_and_runs_nothing(host, monkeypatch, capsys):
     after.close()
 
 
+@pytest.mark.parametrize(
+    "value, ok",
+    [
+        ("2026-12", True),
+        ("2020-01", True),
+        ("2027-01", False),
+        ("0000-01", False),
+        ("2019-12", False),
+        ("2101-01", False),
+    ],
+)
+def test_a_month_the_digest_refuses_runs_nothing(monkeypatch, value, ok):
+    """The digest's year range and "not started yet" are checked before the
+    container (whose entrypoint bootstraps the database) is started."""
+    monkeypatch.setattr(wrapper, "local_today", lambda: datetime.date(2026, 12, 4))
+    if ok:
+        assert wrapper.parse_args(["report", "--month", value]).month == value
+        return
+    with pytest.raises(SystemExit) as stop:
+        wrapper.parse_args(["report", "--month", value])
+    assert stop.value.code == 64
+    assert (
+        shipping_digest.main(
+            ["--month", value],
+            sessions=None,
+            now=datetime.datetime(2026, 12, 4, 18, tzinfo=datetime.timezone.utc),
+        )
+        == 64
+    )
+
+
 def test_the_copied_rules_equal_the_backends():
     """The patterns and lists copied into the wrapper are the backend's."""
     assert wrapper.FACILITY_CATEGORIES == models.FACILITY_CATEGORIES
@@ -338,6 +370,11 @@ def test_the_copied_rules_equal_the_backends():
     for name in ("KEY_PATTERN", "NAME_PATTERN", "BY_PATTERN", "NOTE_PATTERN"):
         assert getattr(wrapper, name).pattern == getattr(facilities, name).pattern
     assert wrapper.MONTH_PATTERN.pattern == shipping_digest.MONTH_PATTERN.pattern
+    assert (wrapper.FIRST_YEAR, wrapper.LAST_YEAR) == (
+        shipping_digest.FIRST_YEAR,
+        shipping_digest.LAST_YEAR,
+    )
+    assert wrapper.TIMEZONE == clock.DEFAULT_TIMEZONE
     assert wrapper.LIMIT_MAX == facility_registry.LIMIT_MAX
     assert wrapper.USAGE == facility_registry.USAGE == shipping_digest.USAGE
 

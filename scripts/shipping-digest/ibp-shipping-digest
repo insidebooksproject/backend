@@ -29,12 +29,14 @@ demand.
 from __future__ import annotations
 
 import argparse
+import datetime
 import fcntl
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONFIG = Path.home() / ".config" / "ibp-shipment-sync"
 KEY_FILE_NAME = "easypost-api-key"
@@ -73,6 +75,10 @@ NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,&()/-]{0,79}")
 BY_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,19}")
 NOTE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,&()/:;-]{0,199}")
 MONTH_PATTERN = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
+FIRST_YEAR = 2020
+LAST_YEAR = 2100
+# ibp/clock.py's default (the stack sets no other [server] timezone).
+TIMEZONE = "America/Chicago"
 # From ibp/facility_registry.py.
 LIMIT_MAX = 500
 
@@ -97,6 +103,30 @@ def matching(pattern: re.Pattern, what: str):
         return value
 
     return check
+
+
+def local_today() -> datetime.date:
+    """Today in ``TIMEZONE`` (in UTC if the host has no zone data)."""
+    try:
+        zone: datetime.tzinfo = ZoneInfo(TIMEZONE)
+    except ZoneInfoNotFoundError:
+        zone = datetime.timezone.utc
+    return datetime.datetime.now(zone).date()
+
+
+def month(value: str) -> str:
+    """An argparse type: a month the digest accepts (``YYYY-MM``, from
+    ``FIRST_YEAR`` to ``LAST_YEAR``, already started), checked here so a
+    month it would refuse never starts a container (and its database
+    bootstrap)."""
+    if not MONTH_PATTERN.fullmatch(value):
+        raise argparse.ArgumentTypeError("not a month as YYYY-MM")
+    year, number = (int(part) for part in value.split("-"))
+    if not FIRST_YEAR <= year <= LAST_YEAR:
+        raise argparse.ArgumentTypeError(f"not a year from {FIRST_YEAR} to {LAST_YEAR}")
+    if datetime.date(year, number, 1) > local_today():
+        raise argparse.ArgumentTypeError(f"{value} has not started yet")
+    return value
 
 
 def limit(value: str) -> int:
@@ -128,9 +158,7 @@ def build_parser() -> Parser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     report = commands.add_parser("report", help="one month's digest")
-    report.add_argument(
-        "--month", required=True, type=matching(MONTH_PATTERN, "YYYY-MM")
-    )
+    report.add_argument("--month", required=True, type=month)
     listing = commands.add_parser("undecided", help="undecided keys to decide")
     listing.add_argument("--limit", type=limit)
     listing.add_argument("--no-address", action="store_true")

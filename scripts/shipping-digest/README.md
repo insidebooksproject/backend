@@ -27,7 +27,10 @@ database bootstrap and errors write to stderr.
 | `list [--category CATEGORY]` | `ibp.facility_registry` | `{"count": n, "facilities": [row]}`, the decided keys |
 
 Every argument is checked by the wrapper before anything runs, against the
-same rules as `ibp/facilities.py`: `KEY` is 16 lowercase hex digits;
+same rules as `ibp/facilities.py` and `ibp/shipping_digest.py`: `--month`
+is `YYYY-MM` from 2020 to 2100 and already started (America/Chicago), so a
+month the digest would refuse never starts a container; `KEY` is 16
+lowercase hex digits;
 `CATEGORY` is one of `tdcj`, `federal`, `county_jail`, `ice`,
 `state_prison`, `other_institution`, `private` (and, for `change` only,
 `undecided`); `--name` (letters, digits, space and `.,&()/-`, up to 80) is
