@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -11,6 +12,8 @@ import sqlalchemy
 from alembic import command
 
 from ibp import books, db_bootstrap, models
+
+from .conftest import DROP_REQUEST_UNIT_COLUMNS, SHIPMENT_TABLES
 
 HOBBIT = "9780547928227"
 
@@ -167,6 +170,37 @@ def test_lookup_without_key_caches_fallback(monkeypatch):
     assert asyncio.run(books.lookup(HOBBIT)).cacheable
 
 
+@pytest.mark.parametrize(("title", "merged"), [("The Hobbit", True), (" ", False)])
+def test_merge_with_claude(monkeypatch, title, merged):
+    """The merge asks Claude with the ISBN prompt; an empty title is no merge."""
+    answer = books.Merged(title=title, author="", confidence="high", notes="")
+    calls = []
+
+    class Messages:  # pylint: disable=too-few-public-methods
+        """A fake ``messages`` with ``parse``."""
+
+        async def parse(self, **kwargs):
+            """Record the call and answer."""
+            calls.append(kwargs)
+            return SimpleNamespace(parsed_output=answer, stop_reason="end_turn")
+
+    class Client:  # pylint: disable=too-few-public-methods
+        """A fake ``AsyncAnthropic``."""
+
+        def __init__(self, **_kwargs):
+            self.messages = Messages()
+
+        async def close(self):
+            """Nothing to close."""
+
+    monkeypatch.setattr(books.anthropic, "AsyncAnthropic", Client)
+    monkeypatch.setattr(books, "setting", lambda option, fallback="": "sk-test")
+    result = asyncio.run(books.merge_with_claude(HOBBIT, CANDIDATES))
+    assert (result == answer) is merged
+    assert calls[0]["system"] == books.SYSTEM_PROMPT
+    assert calls[0]["output_format"] is books.Merged
+
+
 def test_clip_enforces_portal_limit():
     """Whitespace and control characters are cleaned; 100 characters max."""
     assert books.clip(" a\tb\n c ") == "a b c"
@@ -271,12 +305,20 @@ def test_bootstrap_adopts_pre_books_create_all_schema(tmp_path, monkeypatch):
     """A create_all schema from before books gets the books migration."""
     url = f"sqlite:///{tmp_path / 'prebooks.db'}"
     engine = sqlalchemy.create_engine(url)
-    later = ("books", "package_items", "registrations")
+    later = ("books", "package_items", "registrations", "upcs", *SHIPMENT_TABLES)
     tables = [t for name, t in models.Base.metadata.tables.items() if name not in later]
     models.Base.metadata.create_all(engine, tables=tables)
     with engine.begin() as connection:
         # Added after this schema's era.
-        for column in ["inmates.next_request_index", "requests.contents_revision"]:
+        for statement in DROP_REQUEST_UNIT_COLUMNS:
+            connection.execute(sqlalchemy.text(statement))
+        for column in [
+            "inmates.next_request_index",
+            "requests.contents_revision",
+            "inmates.pronouns",
+            "inmates.pronouns_set_by",
+            "inmates.pronouns_set_at",
+        ]:
             table, name = column.split(".")
             connection.execute(
                 sqlalchemy.text(f"ALTER TABLE {table} DROP COLUMN {name}")  # nosec

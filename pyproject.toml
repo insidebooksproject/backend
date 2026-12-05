@@ -6,7 +6,7 @@ authors = [
     { name = "Jon Starr", email = "github@jstarr.me" },
 ]
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 keywords = ["fastapi", "sqlalchemy", "api", "database"]
 license = { text = "MIT" } # Or choose another appropriate license
 
@@ -26,6 +26,7 @@ dependencies = [
     "psycopg2-binary>=2.9",
     "anthropic>=2.6.0",
     "httpx>=0.28.1",
+    "tzdata>=2026.6",
 ]
 
 [dependency-groups]
@@ -39,8 +40,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jonkensta/ibp-server" # Replace with your actual GitHub repo link
-"Bug Tracker" = "https://github.com/jonkensta/ibp-server/issues" # Replace with your actual GitHub repo link
+Homepage = "https://github.com/insidebooksproject/backend"
+"Bug Tracker" = "https://github.com/insidebooksproject/backend/issues"
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]

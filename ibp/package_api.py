@@ -26,20 +26,22 @@ import logging
 from typing import Annotated
 
 import sqlalchemy
-from fastapi import Depends, HTTPException, Path, Query, status
+from fastapi import Depends, HTTPException, Path, Query, Response, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from . import models, schemas, warnings
+from . import models, schemas, upcs, warnings
 from .api import get_session
 from .base import app
+from .book_api import VOLUNTEER
 from .labels import RequestKey, label_package_id
-from .request_api import load_request, request_key
+from .request_api import load_request, request_key, update_contents_revision
+from .titles import title_key
 
 logger = logging.getLogger(__name__)
 
-REQUEST_NOT_FOUND = "Request not found."
 ITEM_NOT_FOUND = "Item not found."
 
 # An item id path parameter; out of range is a 422, before it reaches SQLite.
@@ -86,21 +88,7 @@ async def bump_contents_revision(session: AsyncSession, code: str) -> RequestKey
     docstring); raising later in the transaction rolls the increment back.
     """
     key = request_key(code)
-    found = (
-        await session.execute(
-            sqlalchemy.update(models.Request)
-            .where(
-                models.Request.inmate_jurisdiction == key.jurisdiction,
-                models.Request.inmate_id == key.inmate_id,
-                models.Request.index == key.index,
-            )
-            .values(contents_revision=models.Request.contents_revision + 1)
-            .returning(models.Request.index)
-            .execution_options(synchronize_session=False)
-        )
-    ).scalar_one_or_none()
-    if found is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
+    await update_contents_revision(session, key, 1)
     return key
 
 
@@ -166,6 +154,67 @@ async def save_to_book_cache(session: AsyncSession, item: models.PackageItem) ->
     book.fetched_at = now()
 
 
+async def insert_if_absent(session: AsyncSession, row: models.Base) -> bool:
+    """Insert ``row`` in a savepoint; False (nothing changed) if that fails.
+
+    For cache writes that must never fail the item they come with, such as
+    a row another request inserted first.
+    """
+    try:
+        async with session.begin_nested():
+            session.add(row)
+    except SQLAlchemyError as error:
+        logger.warning("couldn't save %s: %s", type(row).__name__, error)
+        return False
+    return True
+
+
+async def remember_for_next_copy(
+    session: AsyncSession,
+    item: models.PackageItem,
+    item_data: schemas.PackageItemCreate,
+) -> list[schemas.Remembered]:
+    """Save what lets the next copy of an added book fill in by itself.
+
+    Only inserts: a title already cached for the ISBN, or an ISBN already
+    mapped for the UPC, is kept (fixing a cached title is the edit's
+    ``update_cache``). Returns what was saved: ``isbn`` and/or ``upc``.
+    """
+    if item.isbn is None:
+        return []
+    remembered: list[schemas.Remembered] = []
+    timestamp = now()
+    if (
+        item_data.remember_book
+        and await session.get(models.Book, item.isbn) is None
+        and await insert_if_absent(
+            session,
+            models.Book(
+                isbn=item.isbn,
+                title=item.title,
+                author=item.author,
+                source=schemas.ItemSourceEnum.MANUAL.value,
+                fetched_at=timestamp,
+            ),
+        )
+    ):
+        remembered.append("isbn")
+    upc = item_data.upc
+    if (
+        upc is not None
+        and upcs.has_add_on(upc)
+        and await session.get(models.Upc, upc) is None
+        and await insert_if_absent(
+            session,
+            models.Upc(
+                upc=upc, isbn=item.isbn, source=VOLUNTEER, looked_up_at=timestamp
+            ),
+        )
+    ):
+        remembered.append("upc")
+    return remembered
+
+
 @app.get("/requests/{code}", response_model=schemas.Package)
 async def get_package(code: str, session: AsyncSession = Depends(get_session)):
     """Get a filled request with its inmate, books and the inmate's warnings.
@@ -214,7 +263,9 @@ async def add_package_item(
     """Record a book in a filled request's package.
 
     The new item is not registered yet. The response's ``previously_sent``
-    lists this inmate's other requests that already have the same ISBN.
+    lists this inmate's other requests that already have the same ISBN, and
+    ``remembered`` what was saved for the next copy (``remember_book`` and
+    ``upc``; see ``remember_for_next_copy``).
     """
     async with session.begin():
         key = await bump_contents_revision(session, code)
@@ -237,11 +288,13 @@ async def add_package_item(
         )
         session.add(item)
         await session.flush()
+        remembered = await remember_for_next_copy(session, item, item_data)
 
         logger.debug("added package item %d", item.id)
         return schemas.PackageItemCreated(
             **schemas.PackageItem.model_validate(item).model_dump(),
             previously_sent=await previously_sent(session, key, item.isbn),
+            remembered=remembered,
         )
 
 
@@ -367,6 +420,157 @@ async def register_package_item(
         )
         await session.flush()
         logger.debug("registered package item %d", item.id)
+        return schemas.PackageItem.model_validate(item)
+
+
+async def matching_item(
+    session: AsyncSession, key: RequestKey, report: schemas.PortalRegistrationCreate
+) -> models.PackageItem | None:
+    """The unregistered item of a package that a portal report is about.
+
+    First the oldest with the reported ISBN, else the oldest with the same
+    title (compared by ``titles.title_key``: case, accents, punctuation and
+    the article ignored) and no other ISBN, else none.
+    """
+    items = (
+        await session.execute(
+            select(models.PackageItem)
+            .where(item_belongs_to(key), models.PackageItem.registered_at.is_(None))
+            .order_by(models.PackageItem.id)
+        )
+    ).scalars()
+    candidates = list(items)
+    if report.isbn is not None:
+        for item in candidates:
+            if item.isbn == report.isbn:
+                return item
+    title = title_key(report.title)
+    for item in candidates:
+        if item.isbn in (None, report.isbn) and title_key(item.title) == title:
+            return item
+    return None
+
+
+@app.post(
+    "/requests/{code}/portal-registrations",
+    response_model=schemas.PackageItem,
+    status_code=status.HTTP_201_CREATED,
+    responses={200: {"description": "A retry of a report already recorded."}},
+)
+async def record_portal_registration(
+    code: str,
+    report: schemas.PortalRegistrationCreate,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+):
+    """Record a book the portal just saved for this package (extension scan mode).
+
+    In one transaction: the package's matching unregistered book (see
+    ``matching_item``) is marked registered, or, if there is none, a new
+    book is recorded already registered; then a ``registrations`` row is
+    appended. A matched book takes the submitted title and author (what TDCJ
+    has now), and its ISBN if it had none. The same confirmation number
+    reported again for this request with the same title returns the book it
+    recorded (200).
+
+    409 for a tossed or federal request, a ``tdcj_number`` that isn't the
+    request's inmate, or a confirmation number already recorded for this
+    request with another title.
+    """
+    key = request_key(code)
+    async with session.begin():
+        await update_contents_revision(session, key, 0)
+        request = await load_request(session, code)
+        check_not_tossed(request)
+        if key.jurisdiction != schemas.JurisdictionEnum.TEXAS.value:
+            raise conflict("Only Texas books are registered on the portal.")
+        if report.tdcj_number != tdcj_number(key.inmate_id):
+            raise conflict("The portal shipment is for a different inmate.")
+
+        recorded = (
+            await session.execute(
+                select(models.Registration)
+                .where(
+                    models.Registration.inmate_jurisdiction == key.jurisdiction,
+                    models.Registration.inmate_id == key.inmate_id,
+                    models.Registration.request_index == key.index,
+                    models.Registration.confirmation_number
+                    == report.confirmation_number,
+                )
+                .order_by(models.Registration.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if recorded is not None:
+            # Only the same book again is a retry; another book under a
+            # confirmation number already used must not be dropped silently.
+            if recorded.title.casefold() != report.title.casefold():
+                raise conflict(
+                    "That confirmation number is already recorded for another book."
+                )
+            item = await session.get(models.PackageItem, recorded.item_id)
+            if item is None:
+                raise conflict(
+                    "The registration was recorded, but its book was deleted."
+                )
+            response.status_code = status.HTTP_200_OK
+            return schemas.PackageItem.model_validate(item)
+
+        timestamp = now()
+        item = await matching_item(session, key, report)
+        if item is None:
+            item = models.PackageItem(
+                inmate_jurisdiction=key.jurisdiction,
+                inmate_id=key.inmate_id,
+                request_index=key.index,
+                revision=0,
+                isbn=report.isbn,
+                title=report.title,
+                author=report.author,
+                source=(
+                    schemas.ItemSourceEnum.ISBN
+                    if report.isbn is not None
+                    else schemas.ItemSourceEnum.MANUAL
+                ).value,
+                created_at=timestamp,
+                updated_at=timestamp,
+            )
+            session.add(item)
+            await update_contents_revision(session, key, 1)
+        else:
+            isbn = item.isbn if item.isbn is not None else report.isbn
+            if (item.isbn, item.title, item.author) != (
+                isbn,
+                report.title,
+                report.author,
+            ):
+                if (item.title, item.author) != (report.title, report.author):
+                    item.source = schemas.ItemSourceEnum.MANUAL.value
+                item.isbn = isbn
+                item.title = report.title
+                item.author = report.author
+                item.revision += 1
+                item.updated_at = timestamp
+                await update_contents_revision(session, key, 1)
+
+        item.registered_at = timestamp
+        item.confirmation_number = report.confirmation_number
+        await session.flush()
+        session.add(
+            models.Registration(
+                item_id=item.id,
+                inmate_jurisdiction=key.jurisdiction,
+                inmate_id=key.inmate_id,
+                request_index=key.index,
+                title=item.title,
+                author=item.author,
+                tdcj_number=report.tdcj_number,
+                registered_at=timestamp,
+                confirmation_number=report.confirmation_number,
+            )
+        )
+        await session.flush()
+        logger.debug("recorded portal registration of package item %d", item.id)
         return schemas.PackageItem.model_validate(item)
 
 

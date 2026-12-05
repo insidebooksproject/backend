@@ -11,6 +11,8 @@ from alembic import command
 
 from ibp import db_bootstrap, models
 
+from .conftest import DROP_REQUEST_UNIT_COLUMNS, SHIPMENT_TABLES
+
 DEFAULTS = {
     "return_address": {
         "name": "INSIDE BOOKS PROJECT",
@@ -205,12 +207,28 @@ def test_bootstrap_adopts_pre_settings_create_all_schema(tmp_path, monkeypatch):
     tables = [
         table
         for name, table in models.Base.metadata.tables.items()
-        if name not in ("shipping_settings", "books", "package_items", "registrations")
+        if name
+        not in (
+            "shipping_settings",
+            "books",
+            "package_items",
+            "registrations",
+            "upcs",
+            *SHIPMENT_TABLES,
+        )
     ]
     models.Base.metadata.create_all(engine, tables=tables)
     with engine.begin() as connection:
         # Added after this schema's era.
-        for column in ["inmates.next_request_index", "requests.contents_revision"]:
+        for statement in DROP_REQUEST_UNIT_COLUMNS:
+            connection.execute(sqlalchemy.text(statement))
+        for column in [
+            "inmates.next_request_index",
+            "requests.contents_revision",
+            "inmates.pronouns",
+            "inmates.pronouns_set_by",
+            "inmates.pronouns_set_at",
+        ]:
             table, name = column.split(".")
             connection.execute(
                 sqlalchemy.text(f"ALTER TABLE {table} DROP COLUMN {name}")  # nosec

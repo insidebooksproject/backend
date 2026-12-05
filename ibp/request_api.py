@@ -4,9 +4,11 @@ A request's code is the text on its label, e.g. ``TEX-01234567-2``
 (jurisdiction, inmate number, request index; see ``labels.parse_request_code``).
 A malformed code is a 404, like an unknown one. Requests are created at
 ``POST /inmates/{jurisdiction}/{inmate_id}/requests`` (``ibp/api.py``), whose
-response includes the code.
+response includes the code, and are edited (postmark date and action) or
+deleted here.
 """
 
+import datetime
 import io
 import logging
 import typing
@@ -17,14 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from . import models, schemas
-from .api import (
-    address_by_legacy_request_id,
-    build_request_address,
-    get_session,
-    inmate_by_legacy_request_id,
-    load_shipping_settings,
-)
+from . import clock, models, schemas, warnings
+from .addresses import address_request
+from .api import address_by_legacy_request_id, get_session, inmate_by_legacy_request_id
 from .base import app
 from .labels import (
     RequestKey,
@@ -36,12 +33,14 @@ from .labels import (
 
 logger = logging.getLogger(__name__)
 
+REQUEST_NOT_FOUND = "Request not found."
+
 
 def request_key(code: str) -> RequestKey:
     """Parse a request code, or 404 "Request not found." if malformed."""
     key = parse_request_code(code)
     if key is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Request not found.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
     return key
 
 
@@ -60,8 +59,34 @@ async def load_request(session: AsyncSession, code: str, *options) -> models.Req
         )
     ).scalar_one_or_none()
     if request is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Request not found.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
     return request
+
+
+async def update_contents_revision(
+    session: AsyncSession, key: RequestKey, increment: int
+) -> None:
+    """Add ``increment`` to a request's ``contents_revision``, or 404.
+
+    With ``increment=0`` it changes nothing but still takes SQLite's write
+    lock, for a write that only knows later whether the contents change (see
+    the module docstring of ``ibp/package_api.py``).
+    """
+    found = (
+        await session.execute(
+            sqlalchemy.update(models.Request)
+            .where(
+                models.Request.inmate_jurisdiction == key.jurisdiction,
+                models.Request.inmate_id == key.inmate_id,
+                models.Request.index == key.index,
+            )
+            .values(contents_revision=models.Request.contents_revision + increment)
+            .returning(models.Request.index)
+            .execution_options(synchronize_session=False)
+        )
+    ).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=REQUEST_NOT_FOUND)
 
 
 async def load_request_with_unit(session: AsyncSession, code: str) -> models.Request:
@@ -94,7 +119,7 @@ async def get_address_by_legacy_id(
 ):
     """Get the shipping address of a request by its legacy request ID.
 
-    Read-only: does not record a lookup or query the inmate providers.
+    Behaves like ``GET /requests/{code}/address``.
     """
     return await address_by_legacy_request_id(session, legacy_id)
 
@@ -115,42 +140,48 @@ async def delete_request(
     changed since the caller showed them), so no book the volunteer didn't see
     is deleted. Either way, a request with any book ever registered on the
     portal (409, even after the items are deleted) can't be deleted: IBP
-    can't undo a TDCJ registration. The first write is conditional on the
-    same checks, so a concurrent item add or registration can't slip in
-    between check and delete.
+    can't undo a TDCJ registration. The refusals are ``books_conflict``'s,
+    the registration first.
+
+    Concurrency: the transaction's first statement is a write conditional on
+    the same checks (the books' delete, or without ``contents_revision`` the
+    request's), so it holds SQLite's write lock before it checks (see
+    ``ibp/package_api.py``) and a concurrent item add or registration can't
+    slip in between check and delete.
     """
     key = request_key(code)
-    conditions = [
+    is_request = [
         models.Request.inmate_jurisdiction == key.jurisdiction,
         models.Request.inmate_id == key.inmate_id,
         models.Request.index == key.index,
-        ~has_rows(models.Registration, key),
     ]
-    if contents_revision is None:
-        conditions.append(~has_rows(models.PackageItem, key))
-    else:
-        conditions.append(models.Request.contents_revision == contents_revision)
-
+    shown = (
+        []
+        if contents_revision is None
+        else [models.Request.contents_revision == contents_revision]
+    )
     async with session.begin():
         if contents_revision is not None:
             # Books first (the items reference the request), and only while
-            # the request still qualifies; this is the transaction's first
-            # write. If the request's delete below doesn't happen, raising
-            # rolls this back.
+            # the request is unregistered and as shown; this is the
+            # transaction's first write. If the request's delete below
+            # doesn't happen, raising rolls this back.
             await session.execute(
                 sqlalchemy.delete(models.PackageItem)
                 .where(
                     models.PackageItem.inmate_jurisdiction == key.jurisdiction,
                     models.PackageItem.inmate_id == key.inmate_id,
                     models.PackageItem.request_index == key.index,
-                    sqlalchemy.exists().where(*conditions),
+                    sqlalchemy.exists().where(
+                        *is_request, ~has_rows(models.Registration, key), *shown
+                    ),
                 )
                 .execution_options(synchronize_session=False)
             )
         deleted = (
             await session.execute(
                 sqlalchemy.delete(models.Request)
-                .where(*conditions)
+                .where(*is_request, ~has_books(key), *shown)
                 .returning(models.Request.index)
                 .execution_options(synchronize_session=False)
             )
@@ -158,25 +189,48 @@ async def delete_request(
 
         if deleted is None:
             await load_request(session, code)
-            if await session.scalar(
-                sqlalchemy.select(has_rows(models.Registration, key))
-            ):
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    detail="Request has books registered on the portal, "
-                    "so it can't be deleted.",
-                )
-            if contents_revision is not None:
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    detail="The package's books changed since they were shown; "
-                    "check them and try again.",
-                )
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                detail="Request has books recorded; delete them first.",
+            raise await books_conflict(
+                session, key, "deleted", shown=contents_revision is not None
             )
         logger.debug("deleted request")
+
+
+def has_books(key: RequestKey) -> sqlalchemy.ColumnElement[bool]:
+    """Whether the request with ``key`` has books recorded, or ever had one
+    registered on the portal (its ``registrations`` rows outlive the items)."""
+    return sqlalchemy.or_(
+        has_rows(models.PackageItem, key), has_rows(models.Registration, key)
+    )
+
+
+async def books_conflict(
+    session: AsyncSession, key: RequestKey, refused: str, *, shown: bool = False
+) -> HTTPException:
+    """The 409 for a request that has books (``has_books``) and so can't be
+    ``refused`` (e.g. "deleted").
+
+    A registration is named first: deleting the items doesn't remove it, so
+    "delete them first" would not help. With ``shown``, the caller offered
+    to take the books it had shown along (``delete_request`` with a
+    ``contents_revision``), so a refusal for any other reason means the
+    books changed since they were shown.
+    """
+    if await session.scalar(sqlalchemy.select(has_rows(models.Registration, key))):
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Request has books registered on the portal, "
+            f"so it can't be {refused}.",
+        )
+    if shown:
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="The package's books changed since they were shown; "
+            "check them and try again.",
+        )
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        detail="Request has books recorded; delete them first.",
+    )
 
 
 def has_rows(
@@ -190,16 +244,122 @@ def has_rows(
     )
 
 
+def processed_after_edit(request: models.Request, action: str) -> datetime.date:
+    """The processed date ``request`` has once edited to ``action``.
+
+    A Tossed request that becomes Filled is packed now, so it gets today
+    (``clock.today``, the server's zone): the derived shipment links
+    (``ibp/shipment_links.py``) and the delivery latency start from the
+    processed date, and the old one could link it to a box that shipped
+    before it was filled. Any other edit keeps the date. Only edits use
+    this: a new request's processed date comes from the client.
+    """
+    if (
+        action == schemas.ActionEnum.FILLED.value
+        and request.action != schemas.ActionEnum.FILLED.value
+    ):
+        return clock.today()
+    return request.date_processed
+
+
+@app.put("/requests/{code}", response_model=schemas.Request)
+async def update_request(
+    code: str,
+    request_data: schemas.RequestUpdate,
+    session: AsyncSession = Depends(get_session),
+):
+    """Edit a request's postmark date and action, e.g. to fix a mistake at
+    intake without deleting it (which would orphan its printed label: its
+    index is never reused). The label shows neither, so it stays valid.
+
+    The action goes through ``models.Request.set_action`` with the inmate's
+    unit now: a Tossed request that becomes Filled records it, a Filled one
+    keeps what it recorded, a Tossed one has none. A Tossed request that
+    becomes Filled is also processed today (``processed_after_edit``); no
+    other edit changes the processed date. A Filled request with
+    books can't become Tossed, under the same rules as ``delete_request``
+    (409: books recorded, or any ever registered on the portal). Saving the
+    values it has changes nothing. ``contents_revision`` doesn't change: the
+    package's books don't.
+
+    Concurrency: the transaction's first statement is the request's
+    ``contents_revision`` update by 0 (see ``ibp/package_api.py``), so it
+    holds SQLite's write lock before it checks for books. A book added at
+    once (which takes the same lock first, then checks that the request is
+    Filled) either commits before the check, and the edit is refused, or
+    waits and then finds the request Tossed.
+    """
+    key = request_key(code)
+    async with session.begin():
+        await update_contents_revision(session, key, 0)
+        request = await load_request(session, code, selectinload(models.Request.inmate))
+        action = request_data.action.value
+        if (
+            request.action == schemas.ActionEnum.FILLED.value
+            and action != schemas.ActionEnum.FILLED.value
+            and await session.scalar(sqlalchemy.select(has_books(key)))
+        ):
+            raise await books_conflict(session, key, "tossed")
+
+        request.date_postmarked = request_data.date_postmarked
+        request.date_processed = processed_after_edit(request, action)
+        request.set_action(action, request.inmate.unit_name)
+        await session.flush()
+        logger.debug("updated request")
+        return schemas.Request.model_validate(request)
+
+
+@app.post("/requests/{code}/validate", response_model=schemas.RequestValidationWarnings)
+async def validate_request_update(
+    code: str,
+    request_data: schemas.RequestUpdate,
+    session: AsyncSession = Depends(get_session),
+):
+    """Warnings for an edit of a request, before it is saved. Writes nothing.
+
+    Like ``POST /inmates/{jurisdiction}/{inmate_id}/requests/validate``, but
+    the postmark date is compared only with the inmate's requests recorded
+    before this one (``warnings.request``): the warning is the one the
+    request would have had if it had been recorded with this date. It also
+    warns of a postmark after the processed date the edit would leave
+    (``processed_after_edit``).
+    """
+    request = await load_request(
+        session,
+        code,
+        selectinload(models.Request.inmate).selectinload(models.Inmate.requests),
+    )
+    inmate = request.inmate
+    return schemas.RequestValidationWarnings(
+        **warnings.inmate(inmate),
+        **warnings.request(
+            inmate,
+            request_data.date_postmarked,
+            editing=request.index,
+            processed=processed_after_edit(request, request_data.action.value),
+        ),
+    )
+
+
 @app.get("/requests/{code}/address", response_model=schemas.RequestAddress)
 async def get_request_address(code: str, session: AsyncSession = Depends(get_session)):
-    """Get the shipping address for a request.
+    """Get the shipping address for a request, as shippy prints it.
 
-    Read-only: does not record a lookup or query the inmate providers, so it
-    is safe to call once per shipped package. An inmate without a unit cannot
-    be addressed (409).
+    Records no lookup. If the inmate's data is stale (older than ``[warnings]
+    inmates_cache_ttl``), the inmate's own provider (TDCJ or FBOP) is queried
+    first and the inmate updated, so the address follows a transfer.
+    ``inmate_status`` reports the outcome: ``current`` (fresh, or refreshed
+    and listed), ``not_listed`` (the provider answered but has no such
+    inmate, e.g. released; the stored address is returned and the inmate left
+    unchanged) or ``unverified`` (the provider query failed; the stored
+    address is returned). An inmate without a unit, including one the
+    provider lists at a unit IBP doesn't know, cannot be addressed (409).
     """
-    request = await load_request_with_unit(session, code)
-    return build_request_address(request, await load_shipping_settings(session))
+
+    async def load(session: AsyncSession) -> models.Request:
+        return await load_request_with_unit(session, code)
+
+    return await address_request(session, load)
 
 
 @app.get("/requests/{code}/label", response_class=Response)

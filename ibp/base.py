@@ -21,7 +21,8 @@ class EnvInterpolatingConfigParser(configparser.ConfigParser):
         ${DATABASE_URL:-sqlite:///data.db} - reads from env var, uses default if not set
     """
 
-    #: The file this configuration was read from, if any.
+    #: The last file this configuration was read from (the override over
+    #: sample.conf, if any).
     path: Path | None = None
 
     def get(self, section, option, **kwargs):
@@ -61,31 +62,40 @@ def get_toplevel_path() -> Path:
     return Path(__file__).parent.parent
 
 
-def load_config_file(filepath: Path) -> EnvInterpolatingConfigParser:
-    """Read one config file, raising if it is missing or unreadable.
+def load_config_files(filepaths: list[Path]) -> EnvInterpolatingConfigParser:
+    """Read config files in order, each overriding the ones before it.
 
-    ``ConfigParser.read`` silently skips files it cannot open, which would
-    leave the server running on an empty configuration.
+    A section or option a later file leaves out keeps the earlier file's
+    value. Every file must exist and be readable: ``ConfigParser.read``
+    silently skips files it cannot open, which would leave the server running
+    on a configuration nobody wrote.
     """
     server_config = EnvInterpolatingConfigParser()
-    with open(filepath, encoding="utf-8") as file:
-        server_config.read_file(file)
-    server_config.path = filepath.resolve()
+    for filepath in filepaths:
+        with open(filepath, encoding="utf-8") as file:
+            server_config.read_file(file)
+    server_config.path = filepaths[-1].resolve()
     return server_config
 
 
 def read_server_config():
     """Read configuration file at module load time.
 
-    Config file resolution order:
+    ``sample.conf`` in the project toplevel supplies the defaults, and the
+    first of these, if any, is read over it:
+
     1. CONF environment variable (if set) - explicit path override; a
        relative path is resolved against the project toplevel. It must exist.
     2. server.conf (if exists) - local/production config
-    3. sample.conf (fallback) - template
+
+    So an override file need only hold the options it changes. At least one
+    file must exist.
 
     Supports environment variable substitution via ${VAR} or ${VAR:-default} syntax.
     """
     toplevel = get_toplevel_path()
+    sample = toplevel / "sample.conf"
+    defaults = [sample] if sample.exists() else []
 
     # Check for explicit override via CONF environment variable
     config_file = os.getenv("CONF")
@@ -96,19 +106,16 @@ def read_server_config():
                 f"CONF is set to {config_file!r}, but no config file exists at "
                 f"{filepath}"
             )
-        return load_config_file(filepath)
+        return load_config_files([*defaults, filepath])
 
-    # Search default locations in order of precedence
-    for config_file in ["server.conf", "sample.conf"]:
-        filepath = toplevel / config_file
-        if filepath.exists():
-            return load_config_file(filepath)
-
-    # No config file found
-    raise FileNotFoundError(
-        "No configuration file found. "
-        "Set CONF environment variable or create server.conf/sample.conf"
-    )
+    server = toplevel / "server.conf"
+    filepaths = [*defaults, server] if server.exists() else defaults
+    if not filepaths:
+        raise FileNotFoundError(
+            "No configuration file found. "
+            "Set CONF environment variable or create server.conf/sample.conf"
+        )
+    return load_config_files(filepaths)
 
 
 config = read_server_config()
@@ -116,12 +123,30 @@ config = read_server_config()
 
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Configure logging when the application starts."""
+    """Configure logging when the application starts.
+
+    Besides the configured log (stderr by default), WARNING and above go to
+    ``backend.jsonl`` in the log directory (``ibp/error_log.py``); if that
+    can't be written, the backend starts anyway and says so on stderr.
+    """
+    # pylint: disable=import-outside-toplevel,cyclic-import
+    from .error_log import build_backend_handler, client_error_log, get_version
+
     handlers = list(build_log_handlers())
+    json_handler, json_problem = build_backend_handler()
+    if json_handler is not None:
+        handlers.append(json_handler)
     configure_root_logger(handlers)
     configure_external_loggers(handlers)
-    logging.getLogger(__name__).info("Starting IBP Application")
-    yield
+    log = logging.getLogger(__name__)
+    if json_problem:
+        log.warning("%s", json_problem)
+    log.info("Starting IBP Application %s", get_version())
+    client_error_log.open()
+    try:
+        yield
+    finally:
+        client_error_log.close()
 
 
 app = FastAPI(

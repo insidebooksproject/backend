@@ -2,14 +2,31 @@
 
 # pylint: disable=not-callable
 
-from datetime import date, datetime, timedelta
+import math
+from datetime import date, timedelta
 from typing import Optional
 
 from sqlalchemy import String, and_, case, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-from . import models, schemas
+from . import clock, models, schemas
+from .delivery_latency import is_provisional, month_end, percentile
+
+# A postmark month is provisional until it is ``settle_days`` old: a request
+# is only recorded when its letter is answered, so a recent month's counts
+# are still rising. The settle time is the ``SETTLE_PERCENTILE`` of the days
+# from postmark to processing, over the requests postmarked in the
+# ``SETTLE_SAMPLE`` days before the months that ended more than
+# ``SETTLE_AGE`` days ago; ``DEFAULT_SETTLE_DAYS`` when there are fewer than
+# ``SETTLE_MIN_REQUESTS`` of them. Waits outside 0..``MAX_WAIT`` days are
+# mistyped postmarks and are left out.
+SETTLE_PERCENTILE = 0.95
+SETTLE_AGE = 120
+SETTLE_SAMPLE = 365
+SETTLE_MIN_REQUESTS = 50
+DEFAULT_SETTLE_DAYS = 75
+MAX_WAIT = 365
 
 
 def get_month_key(date_column, dialect: str):
@@ -29,11 +46,14 @@ def get_month_key(date_column, dialect: str):
 def calculate_date_range(
     date_range: Optional[str],
 ) -> tuple[Optional[date], Optional[date]]:
-    """Calculate start and end dates from preset."""
+    """Calculate start and end dates from preset.
+
+    The range ends today in the configured time zone (``clock.today``).
+    """
     if not date_range or date_range == "all":
         return None, None
 
-    end_date = datetime.now().date()
+    end_date = clock.today()
 
     if date_range == "6months":
         start_date = end_date - timedelta(days=180)
@@ -45,6 +65,43 @@ def calculate_date_range(
     return start_date, end_date
 
 
+def resolve_date_range(
+    date_range: Optional[str],
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> tuple[Optional[date], Optional[date]]:
+    """The range a metrics endpoint uses: an explicit ``start_date`` or
+    ``end_date`` wins for its bound, and the ``date_range`` preset only fills
+    a bound not given (``all`` and unknown presets fill none)."""
+    preset_start, preset_end = calculate_date_range(date_range)
+    return (
+        start_date if start_date is not None else preset_start,
+        end_date if end_date is not None else preset_end,
+    )
+
+
+async def request_settle_days(session: AsyncSession, today: date) -> int:
+    """How long a postmark month's request counts take to settle, in days
+    (see ``SETTLE_PERCENTILE``). It ignores the page's filters, so a month is
+    provisional or not whatever is being shown."""
+    newest = today - timedelta(days=SETTLE_AGE)
+    rows = await session.execute(
+        select(models.Request.date_postmarked, models.Request.date_processed).where(
+            models.Request.date_postmarked >= newest - timedelta(days=SETTLE_SAMPLE),
+            models.Request.date_postmarked < newest,
+        )
+    )
+    waits = [
+        (processed - postmarked).days
+        for postmarked, processed in rows
+        if (today - month_end(postmarked.strftime("%Y-%m"))).days > SETTLE_AGE
+        and 0 <= (processed - postmarked).days <= MAX_WAIT
+    ]
+    if len(waits) < SETTLE_MIN_REQUESTS:
+        return DEFAULT_SETTLE_DAYS
+    return math.ceil(percentile(waits, SETTLE_PERCENTILE))
+
+
 # pylint: disable=too-many-arguments, too-many-positional-arguments
 async def get_request_metrics(
     session: AsyncSession,
@@ -54,8 +111,11 @@ async def get_request_metrics(
     action: Optional[str] = None,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    settle_days: int = DEFAULT_SETTLE_DAYS,
 ) -> list[schemas.MonthlyMetricPoint]:
-    """Get request counts grouped by month."""
+    """Get request counts grouped by postmark month. A month that ended
+    fewer than ``settle_days`` ago is marked provisional."""
+    today = clock.today()
     # Get database dialect for proper date function
     dialect = session.bind.dialect.name
     month_key = get_month_key(models.Request.date_postmarked, dialect)
@@ -116,6 +176,7 @@ async def get_request_metrics(
             filled_count=row.filled_count,
             tossed_count=row.tossed_count,
             total_count=row.total_count,
+            provisional=is_provisional(row.month, today, settle_days),
         )
         for row in rows
     ]

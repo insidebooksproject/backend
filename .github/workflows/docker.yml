@@ -1,10 +1,10 @@
 name: Docker image
 
-# Builds the backend image for amd64 (beelink demo, desktops) and arm64 (the
-# Raspberry Pi 4 production server) and publishes it to GHCR:
-#   ghcr.io/jonkensta/ibp-backend:main      latest commit on main
-#   ghcr.io/jonkensta/ibp-backend:sha-<sha> every pushed commit on main
-#   ghcr.io/jonkensta/ibp-backend:vX.Y.Z    release tags (production pins one)
+# Builds the backend image for amd64 (desktops) and arm64 (the Raspberry Pi 4
+# production server) and publishes it to GHCR:
+#   ghcr.io/insidebooksproject/backend:main      latest commit on main
+#   ghcr.io/insidebooksproject/backend:sha-<sha> every pushed commit on main
+#   ghcr.io/insidebooksproject/backend:vX.Y.Z    release tags (production pins one)
 # Pull requests build both platforms but push nothing.
 
 on:
@@ -43,9 +43,21 @@ jobs:
             type=sha,format=short
             type=semver,pattern=v{{version}}
 
+      # The version the backend writes into its error log events: the tag
+      # for a release, sha-<short commit> (as the image tag) otherwise.
+      - id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: |
+            IBP_VERSION=${{ steps.version.outputs.version }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

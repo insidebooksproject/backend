@@ -10,10 +10,12 @@ from alembic.script import ScriptDirectory
 import ibp.models
 from ibp import db_bootstrap
 
-from .conftest import TOPLEVEL
+from .conftest import DROP_REQUEST_UNIT_COLUMNS, SHIPMENT_TABLES, TOPLEVEL
 from .test_migrate_end_to_end import run_migrate
 
 PACKAGE_TABLES = {"package_items", "registrations"}
+# Tables added after the package tables, absent from a phase 1 schema too.
+LATER_TABLES = {"upcs", *SHIPMENT_TABLES}
 
 
 def head_revision() -> str:
@@ -102,13 +104,19 @@ def test_bootstrap_adopts_pre_package_items_schema(tmp_path: Path, monkeypatch):
         tables = [
             table
             for name, table in ibp.models.Base.metadata.tables.items()
-            if name not in PACKAGE_TABLES
+            if name not in PACKAGE_TABLES | LATER_TABLES
         ]
         ibp.models.Base.metadata.create_all(engine, tables=tables)
         with engine.begin() as connection:
-            connection.execute(
-                sqlalchemy.text("ALTER TABLE requests DROP COLUMN contents_revision")
-            )
+            # Added by the package_items migration or later ones.
+            for statement in [
+                *DROP_REQUEST_UNIT_COLUMNS,
+                "ALTER TABLE requests DROP COLUMN contents_revision",
+                "ALTER TABLE inmates DROP COLUMN pronouns",
+                "ALTER TABLE inmates DROP COLUMN pronouns_set_by",
+                "ALTER TABLE inmates DROP COLUMN pronouns_set_at",
+            ]:
+                connection.execute(sqlalchemy.text(statement))
         insert_request(engine)
 
         monkeypatch.setattr(db_bootstrap, "get_sync_database_url", lambda: url)
@@ -124,7 +132,7 @@ def test_bootstrap_adopts_pre_package_items_schema(tmp_path: Path, monkeypatch):
 
 
 def test_bootstrap_stamps_current_schema(tmp_path: Path, monkeypatch):
-    """A create_all schema from the current models is stamped head as is."""
+    """A create_all schema from the current models ends up at head."""
     url = f"sqlite:///{tmp_path / 'current.db'}"
     engine = sqlalchemy.create_engine(url)
     try:

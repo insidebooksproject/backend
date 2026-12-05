@@ -2,9 +2,13 @@
 # Install this directory as /srv/ibp; see deploy/pi/README.md.
 #
 #   /srv/ibp/compose.yaml   this file
-#   /srv/ibp/.env           IBP_TAG (and optionally IBP_UID/IBP_GID)
+#   /srv/ibp/.env           IBP_TAG, the ISBN lookup keys (optionally IBP_UID/IBP_GID)
 #   /srv/ibp/nginx.conf     frontend nginx config (HTTP only, LAN + tailnet)
 #   /srv/ibp/data/data.db   the SQLite database (backed up by ibp-backup)
+#   /srv/ibp/logs/          backend.jsonl and client-errors.jsonl, the error
+#                           logs (not under data/: backups hold the database
+#                           only). Create it, owned like data/ and mode 0750,
+#                           before the first start; see README.md (Upgrading).
 
 name: ibp
 
@@ -15,8 +19,11 @@ x-logging: &logging
     max-file: "3"
 
 services:
+  # Only these two services share the stack's network, and the backend's
+  # port 8000 isn't published: the backend trusts X-Real-IP from Docker's
+  # 172.16.0.0/12 for that reason ([server] trusted_proxies).
   ibp-backend:
-    image: ghcr.io/jonkensta/ibp-backend:${IBP_TAG:?set IBP_TAG in .env}
+    image: ghcr.io/insidebooksproject/backend:${IBP_TAG:?set IBP_TAG in .env}
     environment:
       TZ: America/Chicago
       DATABASE_URL: sqlite+aiosqlite:////data/data.db
@@ -24,11 +31,15 @@ services:
       ISBNDB_KEY: ${ISBNDB_KEY:-}
       GOOGLE_BOOKS_KEY: ${GOOGLE_BOOKS_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # The host name in the backend's own error log events (backend.jsonl).
+      IBP_LOG_HOST: ibp-server
     # Own the database as the host user, so host-side tools (ibp-backup,
     # sqlite3) and the container agree on file ownership.
     user: "${IBP_UID:-1000}:${IBP_GID:-1000}"
     volumes:
       - ./data:/data
+      # The error logs (IBP_LOG_DIR=/logs, set in the image).
+      - ./logs:/logs
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/api/health"]
       interval: 30s
@@ -39,7 +50,7 @@ services:
     logging: *logging
 
   ibp-frontend:
-    image: ghcr.io/jonkensta/ibp-frontend:${IBP_TAG:?set IBP_TAG in .env}
+    image: ghcr.io/insidebooksproject/frontend:${IBP_TAG:?set IBP_TAG in .env}
     ports:
       - "80:80"
     volumes:

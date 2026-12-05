@@ -7,14 +7,22 @@ from typing import Optional
 
 import sqlalchemy
 from fastapi import Depends, HTTPException, Query, status
-from nameparser import HumanName  # type: ignore[import]
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from . import db, metrics, models, schemas, warnings
+from . import clock, db, metrics, models, schemas, warnings
+from .addresses import (
+    address_request,
+    load_shipping_settings,
+    shipping_settings_to_schema,
+)
 from .base import app
-from .labels import label_package_id
+from .inmate_search import (
+    parse_name_query,
+    query_inmates_by_name,
+    stale_inmate_clause,
+)
 from .upsert import inmates_by_inmate_id as upsert_inmates_by_inmate_id
 from .upsert import inmates_by_name as upsert_inmates_by_name
 
@@ -55,97 +63,21 @@ async def query_inmates_by_inmate_id(session: AsyncSession, inmate_id: int):
     )
 
 
-# Cap on rows returned by a name search, so unioning multiple candidate
-# (first, last) assignments cannot produce absurdly large responses.
-MAX_SEARCH_RESULTS = 250
-
-
-def parse_name_query(query: str) -> list[tuple[str, str]]:
-    """Parse a free-form name query into candidate (first, last) pairs.
-
-    Volunteers type names however they appear on an envelope: "first last",
-    "last first", or "last, first".  Instead of guessing one (first, last)
-    assignment, every plausible assignment is returned and the search matches
-    the union of them:
-
-    - "maria garcia" / "garcia maria" / "garcia, maria"
-        -> [(first, last), (last, first)] for the two parsed words
-
-    Both components are required (a first initial is enough): the external
-    providers cannot search on a lone name, so a single-word query would
-    silently search only the local cache.  An empty list is returned when the
-    query does not contain two name parts.
-    """
-    name = HumanName(query)
-    first: str = name.first
-    last: str = name.last
-
-    if first and last:
-        candidates = [(first, last)]
-        if first.lower() != last.lower():
-            candidates.append((last, first))
-        return candidates
-
-    return []
-
-
-async def query_inmates_by_name(
-    session: AsyncSession, candidates: list[tuple[str, str]]
-):
-    """Query inmates table by name.
-
-    ``candidates`` holds the plausible (first, last) assignments of the
-    user's query (see :func:`parse_name_query`).  A row matches if any
-    assignment matches, where each non-empty component is a case-insensitive
-    prefix match.  Results are ordered with exact last-name matches first,
-    then by name, and capped at ``MAX_SEARCH_RESULTS`` rows.
-    """
-    lower = sqlalchemy.func.lower
-
-    def prefix_match(column, term: str):
-        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        return column.ilike(escaped + "%", escape="\\")
-
-    matches = []
-    for first, last in candidates:
-        clauses = []
-        if last:
-            clauses.append(prefix_match(models.Inmate.last_name, last))
-        if first:
-            clauses.append(prefix_match(models.Inmate.first_name, first))
-        if clauses:
-            matches.append(sqlalchemy.and_(*clauses))
-
-    tokens = sorted({part.lower() for pair in candidates for part in pair if part})
-    exact_last_rank = sqlalchemy.case(
-        (lower(models.Inmate.last_name).in_(tokens), 0), else_=1
-    )
-
-    statement = (
-        select(models.Inmate)
-        .where(sqlalchemy.or_(*matches))
-        .order_by(
-            exact_last_rank,
-            lower(models.Inmate.last_name),
-            lower(models.Inmate.first_name),
-            models.Inmate.jurisdiction,
-            models.Inmate.id,
-        )
-        .limit(MAX_SEARCH_RESULTS)
-    )
-
-    return (await session.execute(statement)).scalars().all()
-
-
 @app.get("/inmates", response_model=schemas.InmateSearchResults)
 async def search_inmates(
     session: AsyncSession = Depends(get_session),
     query: str = Query(..., description="Inmate name or ID."),
 ):
-    """Perform an inmate search by name or inmate ID."""
+    """Perform an inmate search by name or inmate ID.
 
-    errors = []
+    A name search returns matches whose data is stale (see
+    :func:`inmate_search.stale_inmate_clause`) separately, as ``stale_inmates``. An ID
+    search never sets its match aside.
+    """
+
+    errors: list = []
     inmates = []
+    stale_inmates = []
 
     try:
         inmate_id = int(query.replace("-", ""))
@@ -164,11 +96,20 @@ async def search_inmates(
             raise HTTPException(status_code=status_code, detail=detail)
 
         logger.debug("searching by name (%d candidate orderings)", len(candidates))
+        incomplete: set[str] = set()
         for first, last in candidates:
-            errors.extend(await upsert_inmates_by_name(session, first, last))
+            results = await upsert_inmates_by_name(session, first, last)
+            errors.extend(results.errors)
+            incomplete.update(results.incomplete)
 
-        inmates = await query_inmates_by_name(session, candidates)
-        logger.debug("name search matched %d inmate(s)", len(inmates))
+        stale = stale_inmate_clause(candidates, errors, incomplete)
+        inmates = await query_inmates_by_name(session, candidates, ~stale)
+        stale_inmates = await query_inmates_by_name(session, candidates, stale)
+        logger.debug(
+            "name search matched %d inmate(s), %d more stale",
+            len(inmates),
+            len(stale_inmates),
+        )
 
     else:
         logger.debug("searching by inmate ID")
@@ -178,7 +119,9 @@ async def search_inmates(
 
     # Multiple provider passes can repeat the same error; dedupe for display.
     errors_as_strings = list(dict.fromkeys(map(str, errors)))
-    return schemas.InmateSearchResults(inmates=inmates, errors=errors_as_strings)
+    return schemas.InmateSearchResults(
+        inmates=inmates, stale_inmates=stale_inmates, errors=errors_as_strings
+    )
 
 
 async def load_request_by_legacy_id(
@@ -220,13 +163,16 @@ async def inmate_by_legacy_request_id(
 async def address_by_legacy_request_id(
     session: AsyncSession, legacy_id: int
 ) -> schemas.RequestAddress:
-    """Return the shipping address of a legacy request."""
-    request = await load_request_by_legacy_id(
-        session,
-        legacy_id,
-        selectinload(models.Request.inmate).selectinload(models.Inmate.unit),
-    )
-    return build_request_address(request, await load_shipping_settings(session))
+    """Return the shipping address of a legacy request (see ``address_request``)."""
+
+    async def load(session: AsyncSession) -> models.Request:
+        return await load_request_by_legacy_id(
+            session,
+            legacy_id,
+            selectinload(models.Request.inmate).selectinload(models.Inmate.unit),
+        )
+
+    return await address_request(session, load)
 
 
 # Deprecated aliases of /requests/legacy/{legacy_id}/... (ibp/request_api.py),
@@ -257,93 +203,6 @@ async def get_request_address_by_legacy_request_id(
 ):
     """Deprecated alias of ``GET /requests/legacy/{legacy_id}/address``."""
     return await address_by_legacy_request_id(session, request_id)
-
-
-def format_addressee(inmate: models.Inmate) -> str:
-    """Format an inmate's addressee line, e.g. ``Jane Doe #00012345``."""
-    parts = [part.title() for part in (inmate.first_name, inmate.last_name) if part]
-    return " ".join([*parts, f"#{inmate.id:08d}"])
-
-
-def build_request_address(
-    request: models.Request, settings: schemas.ShippingSettings
-) -> schemas.RequestAddress:
-    """Build a request's shipping address from its inmate and unit.
-
-    The request's inmate and the inmate's unit must already be loaded.  An
-    inmate without a unit cannot be shipped to, so that is a 409 error.
-    ``settings`` supplies the unit mailroom recipient line.
-    """
-    inmate = request.inmate
-    unit = inmate.unit
-
-    if unit is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"{inmate.jurisdiction} inmate #{inmate.id:08d} is not assigned "
-                "to a unit; cannot address a package."
-            ),
-        )
-
-    return schemas.RequestAddress(
-        name=format_addressee(inmate),
-        first_name=inmate.first_name,
-        last_name=inmate.last_name,
-        jurisdiction=schemas.JurisdictionEnum(inmate.jurisdiction),
-        id=inmate.id,
-        datetime_fetched=inmate.datetime_fetched,
-        request_index=request.index,
-        request_id=request.request_id,
-        code=label_package_id(request),
-        action=schemas.ActionEnum(request.action),
-        unit_name=unit.name,
-        unit_recipient_name=settings.unit_recipient_name,
-        street1=unit.street1,
-        street2=unit.street2,
-        city=unit.city,
-        state=unit.state,
-        zipcode=unit.zipcode,
-        shipping_method=(
-            schemas.ShippingMethodEnum(unit.shipping_method)
-            if unit.shipping_method
-            else None
-        ),
-    )
-
-
-def shipping_settings_to_schema(
-    row: Optional[models.ShippingSettings],
-) -> schemas.ShippingSettings:
-    """Convert the settings row (or the defaults, if missing) to its schema."""
-    values = (
-        {column: getattr(row, column) for column in models.DEFAULT_SHIPPING_SETTINGS}
-        if row is not None
-        else models.DEFAULT_SHIPPING_SETTINGS
-    )
-    return schemas.ShippingSettings.model_validate(
-        {
-            "return_address": {
-                "name": values["return_name"],
-                "street1": values["return_street1"],
-                "street2": values["return_street2"],
-                "city": values["return_city"],
-                "state": values["return_state"],
-                "zipcode": values["return_zipcode"],
-            },
-            "unit_recipient_name": values["unit_recipient_name"],
-        }
-    )
-
-
-async def load_shipping_settings(session: AsyncSession) -> schemas.ShippingSettings:
-    """Load the shipping settings, falling back to the defaults if unset.
-
-    The row is seeded by the migration and by ``ibp.db_bootstrap``; the
-    fallback only matters for a schema built by ``create_all`` alone.
-    """
-    row = await session.get(models.ShippingSettings, models.SHIPPING_SETTINGS_ID)
-    return shipping_settings_to_schema(row)
 
 
 @app.get("/shipping-settings", response_model=schemas.ShippingSettings)
@@ -395,6 +254,12 @@ async def update_shipping_settings(
     return shipping_settings_to_schema(row)
 
 
+@app.get("/server-config", response_model=schemas.ServerConfig)
+async def get_server_config():
+    """Get the read-only settings from the server's config file."""
+    return schemas.ServerConfig(timezone=clock.TIMEZONE.key)
+
+
 def inmate_view_statement(jurisdiction: schemas.JurisdictionEnum, inmate_id: int):
     """Select one inmate with everything the inmate view shows."""
     return (
@@ -416,7 +281,7 @@ def inmate_view_statement(jurisdiction: schemas.JurisdictionEnum, inmate_id: int
 MAX_LOOKUPS_PER_INMATE = 3
 
 
-@app.get("/inmates/{jurisdiction}/{inmate_id}", response_model=schemas.Inmate)
+@app.get("/inmates/{jurisdiction}/{inmate_id}", response_model=schemas.InmateView)
 async def get_inmate(
     jurisdiction: schemas.JurisdictionEnum,
     inmate_id: int,
@@ -442,7 +307,7 @@ async def get_inmate(
 
 @app.post(
     "/inmates/{jurisdiction}/{inmate_id}/lookups",
-    response_model=schemas.Inmate,
+    response_model=schemas.InmateView,
     status_code=status.HTTP_201_CREATED,
 )
 async def record_lookup(
@@ -464,7 +329,7 @@ async def record_lookup(
     # winner's refresh, if any, is committed too).
     for attempt in itertools.count(1):
         try:
-            inmate = await _record_lookup_once(session, jurisdiction, inmate_id)
+            await _record_lookup_once(session, jurisdiction, inmate_id)
         except sqlalchemy.exc.IntegrityError:
             if attempt >= LOOKUP_ATTEMPTS:
                 raise
@@ -472,8 +337,17 @@ async def record_lookup(
             continue
         break
 
-    await session.refresh(inmate)
-    return inmate
+    # Reload what the commit expired. Not session.refresh(inmate): an inmate
+    # just refreshed from its provider (merged in ibp/upsert.py) has lost the
+    # view's loader options, so a refresh would leave its relationships to
+    # lazy-load, which fails under asyncio.
+    return (
+        await session.execute(
+            inmate_view_statement(jurisdiction, inmate_id).execution_options(
+                populate_existing=True
+            )
+        )
+    ).scalar_one()
 
 
 # Attempts to record a lookup before giving up on concurrent index collisions.
@@ -596,10 +470,11 @@ async def add_request(
     single ``UPDATE ... RETURNING``, so indexes are never reused and two
     stations adding at once get distinct ones. It is the first statement of
     the transaction, so on SQLite it takes the write lock straight away and a
-    concurrent add waits for it instead of failing.
+    concurrent add waits for it instead of failing. A Filled request records
+    the inmate's unit as it is now (``models.Request.set_action``).
     """
     async with session.begin():
-        next_index = (
+        allocated = (
             await session.execute(
                 sqlalchemy.update(models.Inmate)
                 .where(
@@ -607,22 +482,28 @@ async def add_request(
                     models.Inmate.id == inmate_id,
                 )
                 .values(next_request_index=models.Inmate.next_request_index + 1)
-                .returning(models.Inmate.next_request_index - 1)
+                .returning(
+                    models.Inmate.next_request_index - 1, models.Inmate.unit_name
+                )
                 .execution_options(synchronize_session=False)
             )
-        ).scalar_one_or_none()
+        ).one_or_none()
 
-        if next_index is None:
+        if allocated is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Inmate not found."
             )
 
+        next_index, unit_name = allocated
+        values = request_data.model_dump()
+        action = values.pop("action")
         request = models.Request(
-            **request_data.model_dump(),
+            **values,
             inmate_jurisdiction=jurisdiction,
             inmate_id=inmate_id,
             index=next_index,
         )
+        request.set_action(action.value, unit_name)
         session.add(request)
 
     await session.refresh(request)
@@ -669,38 +550,40 @@ async def get_request_address(
 ):
     """Get the shipping address for a request (deprecated alias).
 
-    Read-only: does not record a lookup or query the inmate providers, so it
-    is safe to call once per shipped package.
+    Like ``GET /requests/{code}/address``, a stale inmate is refreshed first.
     """
-    inmate = (
-        await session.execute(
-            select(models.Inmate).where(
-                models.Inmate.jurisdiction == jurisdiction,
-                models.Inmate.id == inmate_id,
+
+    async def load(session: AsyncSession) -> models.Request:
+        inmate = (
+            await session.execute(
+                select(models.Inmate).where(
+                    models.Inmate.jurisdiction == jurisdiction,
+                    models.Inmate.id == inmate_id,
+                )
             )
-        )
-    ).scalar_one_or_none()
+        ).scalar_one_or_none()
 
-    if inmate is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"{jurisdiction.value} inmate #{inmate_id:08d} not found.",
-        )
+        if inmate is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{jurisdiction.value} inmate #{inmate_id:08d} not found.",
+            )
 
-    request = await get_request_with_unit(
-        session, jurisdiction, inmate_id, request_index
-    )
-
-    if request is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=(
-                f"Request #{request_index} not found for "
-                f"{jurisdiction.value} inmate #{inmate_id:08d}."
-            ),
+        request = await get_request_with_unit(
+            session, jurisdiction, inmate_id, request_index
         )
 
-    return build_request_address(request, await load_shipping_settings(session))
+        if request is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Request #{request_index} not found for "
+                    f"{jurisdiction.value} inmate #{inmate_id:08d}."
+                ),
+            )
+        return request
+
+    return await address_request(session, load)
 
 
 @app.post(
@@ -793,6 +676,88 @@ async def delete_comment(
         logger.debug("deleting comment")
 
         await session.delete(comment)
+
+
+async def load_inmate_for_update(
+    session: AsyncSession, jurisdiction: schemas.JurisdictionEnum, inmate_id: int
+) -> models.Inmate:
+    """Return an inmate locked for update, or 404 "Inmate not found."."""
+    inmate = (
+        await session.execute(
+            select(models.Inmate)
+            .where(
+                models.Inmate.jurisdiction == jurisdiction,
+                models.Inmate.id == inmate_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    if inmate is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inmate not found."
+        )
+
+    return inmate
+
+
+@app.put(
+    "/inmates/{jurisdiction}/{inmate_id}/pronouns",
+    response_model=schemas.InmatePronouns,
+)
+async def set_pronouns(
+    jurisdiction: schemas.JurisdictionEnum,
+    inmate_id: int,
+    pronouns_data: schemas.PronounsSet,
+    session: AsyncSession = Depends(get_session),
+):
+    """Record the pronouns an inmate stated in a letter.
+
+    Only for pronouns the person wrote; never inferred. ``set_by`` (the
+    volunteer's initials) and the time are recorded with them. They are shown
+    in the inmate view and at the packing station, never on a label, in the
+    shipping address or in search results.
+    """
+    set_at = datetime.datetime.now(datetime.timezone.utc)
+
+    async with session.begin():
+        inmate = await load_inmate_for_update(session, jurisdiction, inmate_id)
+        inmate.pronouns = pronouns_data.pronouns
+        inmate.pronouns_set_by = pronouns_data.set_by
+        inmate.pronouns_set_at = set_at
+
+    # Never log the pronouns or the initials.
+    logger.debug("recorded pronouns for %s inmate %s", jurisdiction.value, inmate_id)
+
+    return schemas.InmatePronouns(
+        pronouns=pronouns_data.pronouns, set_by=pronouns_data.set_by, set_at=set_at
+    )
+
+
+# A POST with a body rather than a DELETE: initials are required to clear,
+# and DELETE bodies are unreliable through proxies.
+@app.post(
+    "/inmates/{jurisdiction}/{inmate_id}/pronouns/clear",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def clear_pronouns(
+    jurisdiction: schemas.JurisdictionEnum,
+    inmate_id: int,
+    clear_data: schemas.PronounsClear,  # pylint: disable=unused-argument
+    session: AsyncSession = Depends(get_session),
+):
+    """Clear an inmate's recorded pronouns; clearing none is not an error.
+
+    ``set_by`` (the volunteer's initials) is required, but, as there is no
+    history, not stored.
+    """
+    async with session.begin():
+        inmate = await load_inmate_for_update(session, jurisdiction, inmate_id)
+        inmate.pronouns = None
+        inmate.pronouns_set_by = None
+        inmate.pronouns_set_at = None
+
+    logger.debug("cleared pronouns for %s inmate %s", jurisdiction.value, inmate_id)
 
 
 @app.get("/units", response_model=list[schemas.Unit])
@@ -912,12 +877,13 @@ async def get_metrics_requests(
     """Get request metrics aggregated by month."""
     logger.debug("Fetching request metrics")
 
-    # Calculate date range from preset if provided
-    if date_range and not (start_date and end_date):
-        start_date, end_date = metrics.calculate_date_range(date_range)
+    # Explicit bounds win; the preset fills only a bound not given.
+    start_date, end_date = metrics.resolve_date_range(date_range, start_date, end_date)
 
+    settle_days = await metrics.request_settle_days(session, clock.today())
     data = await metrics.get_request_metrics(
         session=session,
+        settle_days=settle_days,
         unit_jurisdiction=unit_jurisdiction,
         unit_name=unit_name,
         jurisdiction=jurisdiction if jurisdiction != "All" else None,
@@ -928,11 +894,14 @@ async def get_metrics_requests(
 
     return schemas.RequestMetricsResponse(
         data=data,
+        settle_days=settle_days,
         filters_applied={
             "unit_jurisdiction": unit_jurisdiction,
             "unit_name": unit_name,
             "jurisdiction": jurisdiction,
             "action": action,
             "date_range": date_range,
+            "start_date": start_date,
+            "end_date": end_date,
         },
     )

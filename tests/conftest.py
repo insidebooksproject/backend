@@ -12,6 +12,28 @@ import pytest
 TOPLEVEL = Path(__file__).resolve().parent.parent
 MIGRATE_SCRIPT = TOPLEVEL / "scripts" / "migrate.py"
 
+# Tables added by the shipment tracking migration, in an order they can be
+# dropped in; tests that build an older schema with create_all leave them out.
+SHIPMENT_TABLES = ("package_shipments", "tracking_events", "shipments")
+DROP_SHIPMENT_TABLES = [f"DROP TABLE {table}" for table in SHIPMENT_TABLES]
+# Added by the migration after the shipment tracking one; tests that build an
+# older schema with create_all drop them.
+REQUEST_UNIT_COLUMNS = ("unit_recorded", "unit_name")
+DROP_REQUEST_UNIT_COLUMNS = [
+    f"ALTER TABLE requests DROP COLUMN {column}" for column in REQUEST_UNIT_COLUMNS
+]
+# Added by the migration after that; tests building an older schema with the
+# shipment tables drop it.
+DROP_EVER_SCANNED = "ALTER TABLE shipments DROP COLUMN ever_scanned"
+# Added by the migration after that; tests building an older schema with the
+# shipment tables drop them (the index first: SQLite can't drop an indexed
+# column).
+DROP_FACILITY_REGISTRY = [
+    "DROP INDEX ix_shipments_facility_key",
+    "ALTER TABLE shipments DROP COLUMN facility_key",
+    "DROP TABLE facilities",
+]
+
 if str(TOPLEVEL) not in sys.path:
     sys.path.insert(0, str(TOPLEVEL))
 
@@ -160,8 +182,8 @@ def api_db(
 
     Yields a synchronous sessionmaker for seeding and inspecting the database;
     the app's ``get_session`` dependency is overridden to use the same file.
-    Inmate and book providers are patched to raise so no test can reach a
-    live website.
+    Inmate and book providers are patched to raise so no test can reach a live
+    website.
     """
     # pylint: disable=import-outside-toplevel
     from sqlalchemy import create_engine
@@ -175,15 +197,18 @@ def api_db(
 
     from ibp import api, books, providers
     from ibp.base import app
-    from ibp.db import Base
+    from ibp.db import Base, use_sqlite_pragmas
 
+    # WAL and the busy timeout, as in production.
     path = tmp_path / "api.db"
     sync_engine = create_engine(f"sqlite:///{path}")
+    use_sqlite_pragmas(sync_engine)
     Base.metadata.create_all(sync_engine)
 
     async_engine = create_async_engine(
         f"sqlite+aiosqlite:///{path}", poolclass=NullPool
     )
+    use_sqlite_pragmas(async_engine)
     async_session = async_sessionmaker(
         autocommit=False, autoflush=False, bind=async_engine, class_=AsyncSession
     )

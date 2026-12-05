@@ -6,7 +6,17 @@ from typing import Optional
 import sqlalchemy
 import sqlalchemy.orm
 import sqlalchemy.types
-from sqlalchemy import Date, DateTime, Enum, Integer, String, Text, TypeDecorator
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    Enum,
+    Float,
+    Integer,
+    String,
+    Text,
+    TypeDecorator,
+)
 from sqlalchemy.ext.declarative import declared_attr
 from sqlalchemy.orm import mapped_column  # pylint: disable=no-name-in-module
 from sqlalchemy.orm import Mapped, relationship
@@ -169,6 +179,15 @@ class Inmate(Base):
         Integer, nullable=False, default=0, server_default=sqlalchemy.text("0")
     )
 
+    # Pronouns the person stated in a letter, and the initials of the
+    # volunteer who recorded them and when. All NULL when none were stated;
+    # set and cleared together, and never filled from the provider's ``sex``.
+    # Provider upserts (ibp/upsert.py) merge an Inmate without these, so they
+    # survive a refresh.
+    pronouns: Mapped[Optional[str]] = mapped_column(String(30))
+    pronouns_set_by: Mapped[Optional[str]] = mapped_column(String(40))
+    pronouns_set_at: Mapped[Optional[datetime.datetime]] = mapped_column(TZDateTime())
+
     requests: Mapped[list["Request"]] = relationship(
         "Request",
         back_populates="inmate",
@@ -228,6 +247,19 @@ class Request(HasInmateIndex, Base):
 
     request_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
+    # The inmate's unit (in ``inmate_jurisdiction``) when the request was
+    # filled: where the person was when the package was prepared, kept after
+    # a transfer. ``unit_recorded`` says whether it was recorded at all, as
+    # the unit can be NULL (the inmate's unit was unknown then). Both are
+    # kept up by ``set_action``: recorded for a Filled request, NULL and
+    # false for a Tossed one, and false (nothing known) for every request
+    # filled before the columns were added. No foreign key: a unit renamed
+    # or removed later just matches nothing.
+    unit_name: Mapped[Optional[str]] = mapped_column(String)
+    unit_recorded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sqlalchemy.false()
+    )
+
     # Incremented on every add, edit or delete of the request's items, in the
     # same transaction (see ibp/package_api.py).
     contents_revision: Mapped[int] = mapped_column(
@@ -241,6 +273,24 @@ class Request(HasInmateIndex, Base):
         cascade="all, delete-orphan",
         collection_class=list,
     )
+
+    def set_action(self, action: str, inmate_unit_name: Optional[str]) -> None:
+        """Set the action, keeping ``unit_name`` and ``unit_recorded`` in
+        step with it.
+
+        ``inmate_unit_name`` is the inmate's current unit. A request that
+        becomes Filled (a new one, or one that was Tossed) records it, even
+        when it is None; one already Filled keeps what it recorded (or that
+        nothing was), so an edit after a transfer doesn't move it; a Tossed
+        one has no unit and records none.
+        """
+        if action != "Filled":
+            self.unit_name = None
+            self.unit_recorded = False
+        elif self.action != "Filled":
+            self.unit_name = inmate_unit_name
+            self.unit_recorded = True
+        self.action = action
 
 
 # The columns of a request's key, as referenced by package items and
@@ -293,6 +343,8 @@ class PackageItem(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(TZDateTime(), nullable=False)
     updated_at: Mapped[datetime.datetime] = mapped_column(TZDateTime(), nullable=False)
     registered_at: Mapped[Optional[datetime.datetime]] = mapped_column(TZDateTime())
+    # The portal's confirmation number, when the extension reported one.
+    confirmation_number: Mapped[Optional[str]] = mapped_column(String(32))
 
     request: Mapped["Request"] = relationship(
         "Request", back_populates="items", uselist=False
@@ -306,6 +358,8 @@ class Registration(Base):
     (without a foreign key) after the item itself is deleted, and a request
     with registrations cannot be deleted. ``tdcj_number`` is the inmate
     number as sent to the portal (zero-padded to 8 digits).
+    ``confirmation_number`` is the portal's confirmation number when the
+    extension reported one (scan mode does; the older batch report doesn't).
     """
 
     __tablename__ = "registrations"
@@ -329,6 +383,7 @@ class Registration(Base):
     registered_at: Mapped[datetime.datetime] = mapped_column(
         TZDateTime(), nullable=False
     )
+    confirmation_number: Mapped[Optional[str]] = mapped_column(String(32))
 
 
 class Comment(HasInmateIndex, Base):
@@ -422,3 +477,252 @@ class Book(Base):
     confidence: Mapped[Optional[str]] = mapped_column(String(10))
     candidates: Mapped[Optional[str]] = mapped_column(Text)
     fetched_at: Mapped[datetime.datetime] = mapped_column(TZDateTime, nullable=False)
+
+
+SHIPMENT_KINDS = ("individual", "bulk", "other")
+LINK_BASES = ("reference", "inmate_number", "unit_session")
+# What kind of place a facility key is (``ibp.facilities``): ``undecided``
+# until a decision, then one of the rest. Only ``undecided`` and ``private``
+# are named in the table's checks, so a category can be added without a
+# table rebuild.
+FACILITY_CATEGORIES = (
+    "undecided",
+    "tdcj",
+    "federal",
+    "county_jail",
+    "ice",
+    "state_prison",
+    "other_institution",
+    "private",
+)
+FacilityCategory = Enum(
+    *FACILITY_CATEGORIES,
+    name="facility_category_enum",
+    native_enum=False,
+    length=30,
+)
+
+
+class Shipment(Base):
+    """Sqlalchemy model for one EasyPost postage label, filled by the sync job.
+
+    ``ibp/shipment_sync.py`` writes these from EasyPost; nothing else does.
+    No recipient name or street address is stored: only the inmate number
+    parsed from an individual label's addressee line and the unit the label
+    went to, when either can be told, or, for a label with no unit, its
+    ``facility_key``: a hash of its delivery address (``ibp.facilities``),
+    never the address itself. ``reference`` is the label's EasyPost
+    reference if it is an ``ibp1:`` tag (see ``shipment_sync.parse_reference``),
+    else NULL; the
+    ``request_*`` columns are the request it names, without a foreign key
+    since the tag may name one IBP no longer has.
+    """
+
+    __tablename__ = "shipments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    easypost_id: Mapped[str] = mapped_column(String(40), nullable=False, unique=True)
+    tracking_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    tracker_id: Mapped[Optional[str]] = mapped_column(String(40))
+    purchased_at: Mapped[datetime.datetime] = mapped_column(
+        TZDateTime(), nullable=False
+    )
+    weight_oz: Mapped[Optional[float]] = mapped_column(Float)
+    cost_cents: Mapped[Optional[int]] = mapped_column(Integer)
+    service: Mapped[Optional[str]] = mapped_column(String(40))
+    reference: Mapped[Optional[str]] = mapped_column(String(255))
+    kind: Mapped[str] = mapped_column(
+        Enum(*SHIPMENT_KINDS, name="shipment_kind_enum", native_enum=False),
+        nullable=False,
+    )
+
+    unit_jurisdiction: Mapped[Optional[str]] = mapped_column(Jurisdiction)
+    unit_name: Mapped[Optional[str]] = mapped_column(String)
+    # Set by the sync only for a label with no unit (NULL otherwise): its
+    # ``facilities`` row says what kind of place it went to. No foreign key,
+    # like the request columns.
+    facility_key: Mapped[Optional[str]] = mapped_column(String(16), index=True)
+
+    request_jurisdiction: Mapped[Optional[str]] = mapped_column(Jurisdiction)
+    request_inmate_id: Mapped[Optional[int]] = mapped_column(Integer)
+    request_index: Mapped[Optional[int]] = mapped_column(Integer)
+
+    inmate_number: Mapped[Optional[str]] = mapped_column(String(8))
+
+    refund_status: Mapped[Optional[str]] = mapped_column(String(20))
+    tracker_status: Mapped[Optional[str]] = mapped_column(String(30))
+    # Whether USPS was ever seen handling the label (a scanned tracker status
+    # or event, see ``shipment_links.UNSCANNED``). Only ever set, never
+    # cleared: a later status (``pre_transit`` again, ``error``) or a refund
+    # request doesn't undo a scan.
+    ever_scanned: Mapped[bool] = mapped_column(
+        sqlalchemy.Boolean,
+        nullable=False,
+        default=False,
+        server_default=sqlalchemy.false(),
+    )
+    synced_at: Mapped[datetime.datetime] = mapped_column(TZDateTime(), nullable=False)
+
+    events: Mapped[list["TrackingEvent"]] = relationship(
+        "TrackingEvent",
+        order_by="[TrackingEvent.occurred_at, TrackingEvent.id]",
+        cascade="all, delete-orphan",
+        collection_class=list,
+    )
+
+
+class TrackingEvent(Base):
+    """Sqlalchemy model for one tracking event of a shipment, as received.
+
+    Every event is kept, returns, refusals and repeated ``delivered`` events
+    included, and none is ever deleted by the sync. An event is identified
+    by its values (time, status, detail, message, place) plus
+    ``occurrence``: 0 for the first event with those values in the tracker's
+    list, 1 for an identical repeat, and so on. A re-sync inserts only keys
+    not already stored. ``local_time`` is the carrier's local time string,
+    when EasyPost gives one.
+    """
+
+    __tablename__ = "tracking_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    shipment_id: Mapped[int] = mapped_column(
+        Integer,
+        sqlalchemy.ForeignKey("shipments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    occurred_at: Mapped[datetime.datetime] = mapped_column(TZDateTime(), nullable=False)
+    local_time: Mapped[Optional[str]] = mapped_column(String(40))
+    status: Mapped[Optional[str]] = mapped_column(String(30))
+    status_detail: Mapped[Optional[str]] = mapped_column(String(40))
+    message: Mapped[Optional[str]] = mapped_column(Text)
+    city: Mapped[Optional[str]] = mapped_column(String(100))
+    state: Mapped[Optional[str]] = mapped_column(String(20))
+    zip: Mapped[Optional[str]] = mapped_column(String(12))
+    occurrence: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sqlalchemy.text("0")
+    )
+
+
+# NULLs are distinct in a unique index, so the optional values are compared
+# as empty strings.
+Index(
+    "uq_tracking_events_event",
+    TrackingEvent.shipment_id,
+    TrackingEvent.occurred_at,
+    sqlalchemy.func.coalesce(TrackingEvent.status, ""),
+    sqlalchemy.func.coalesce(TrackingEvent.status_detail, ""),
+    sqlalchemy.func.coalesce(TrackingEvent.message, ""),
+    sqlalchemy.func.coalesce(TrackingEvent.city, ""),
+    sqlalchemy.func.coalesce(TrackingEvent.state, ""),
+    sqlalchemy.func.coalesce(TrackingEvent.zip, ""),
+    TrackingEvent.occurrence,
+    unique=True,
+)
+
+
+class PackageShipment(Base):
+    """Sqlalchemy model linking a request to a label it could have shipped under.
+
+    Derived: ``shipment_sync.rebuild_links`` deletes and rebuilds every row
+    from ``shipments``, ``tracking_events`` and the request data. ``basis``
+    says which rule made the link.
+    """
+
+    __tablename__ = "package_shipments"
+
+    __table_args__ = (
+        PrimaryKeyConstraint(*REQUEST_KEY_COLUMNS, "shipment_id"),
+        ForeignKeyConstraint(
+            REQUEST_KEY_COLUMNS, REQUEST_KEY_TARGETS, ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(["shipment_id"], ["shipments.id"], ondelete="CASCADE"),
+        Index("ix_package_shipments_shipment", "shipment_id"),
+    )
+
+    inmate_jurisdiction: Mapped[str] = mapped_column(Jurisdiction, nullable=False)
+    inmate_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    shipment_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    basis: Mapped[str] = mapped_column(
+        Enum(*LINK_BASES, name="link_basis_enum", native_enum=False), nullable=False
+    )
+
+    shipment: Mapped["Shipment"] = relationship("Shipment", uselist=False)
+
+
+class Facility(Base):
+    """Sqlalchemy model for one delivery address (``facility_key``) of labels
+    that matched no unit, and what kind of place it is.
+
+    The sync adds a row ``undecided`` the first time it sees a key, with the
+    keyword rules' ``suggested_category``; a decision (the registry command,
+    ``ibp/facility_registry.py``) sets its ``category`` once, and the sync
+    never writes a decided row. A ``private`` row (a home, or anything that
+    is not an institution) holds only its key, category and decision: no
+    name, no address and no note (free text could hold either). An
+    institution's row also holds the facility's name, as the decision gave
+    it, its plain address (``address_line`` is a P.O. box or street in
+    canonical words) and an optional note. The checks keep it so.
+    """
+
+    __tablename__ = "facilities"
+
+    __table_args__ = (
+        CheckConstraint(
+            "(category = 'undecided' AND decided_by IS NULL AND decided_at IS NULL)"
+            " OR (category <> 'undecided' AND decided_by IS NOT NULL"
+            " AND decided_at IS NOT NULL)",
+            name="decision_recorded",
+        ),
+        CheckConstraint(
+            "category NOT IN ('undecided', 'private') OR (facility_name IS NULL"
+            " AND address_line IS NULL AND city IS NULL AND state IS NULL"
+            " AND zip5 IS NULL AND note IS NULL)",
+            name="address_only_for_institutions",
+        ),
+        CheckConstraint(
+            "category IN ('undecided', 'private') OR "
+            "(facility_name IS NOT NULL AND zip5 IS NOT NULL)",
+            name="institution_named",
+        ),
+    )
+
+    facility_key: Mapped[str] = mapped_column(String(16), primary_key=True)
+    category: Mapped[str] = mapped_column(
+        FacilityCategory,
+        nullable=False,
+        default="undecided",
+        server_default="undecided",
+    )
+    suggested_category: Mapped[Optional[str]] = mapped_column(FacilityCategory)
+    facility_name: Mapped[Optional[str]] = mapped_column(String(80))
+    address_line: Mapped[Optional[str]] = mapped_column(String(100))
+    city: Mapped[Optional[str]] = mapped_column(String(50))
+    state: Mapped[Optional[str]] = mapped_column(String(2))
+    zip5: Mapped[Optional[str]] = mapped_column(String(5))
+    decided_by: Mapped[Optional[str]] = mapped_column(String(20))
+    decided_at: Mapped[Optional[datetime.datetime]] = mapped_column(TZDateTime())
+    note: Mapped[Optional[str]] = mapped_column(String(200))
+    first_seen_at: Mapped[datetime.datetime] = mapped_column(
+        TZDateTime(), nullable=False
+    )
+
+
+class Upc(Base):
+    """Sqlalchemy model for the UPC -> ISBN map that volunteers fill.
+
+    A volunteer's ISBN (``source`` ``volunteer``) is keyed by the full code
+    with its 2- or 5-digit add-on, since the 12-digit UPC identifies only the
+    publisher and price point. Rows keyed by a bare 12-digit UPC, with
+    ``source`` ``upcitemdb`` or ``barcodelookup`` and ``isbn`` NULL, are
+    misses cached by UPC lookup services since removed; they answer nothing.
+    """
+
+    __tablename__ = "upcs"
+
+    upc: Mapped[str] = mapped_column(String(17), primary_key=True)
+    isbn: Mapped[Optional[str]] = mapped_column(String(13))
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    looked_up_at: Mapped[datetime.datetime] = mapped_column(TZDateTime, nullable=False)
