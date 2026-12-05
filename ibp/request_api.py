@@ -8,6 +8,7 @@ response includes the code, and are edited (postmark date and action) or
 deleted here.
 """
 
+import datetime
 import io
 import logging
 
@@ -17,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from . import models, schemas, warnings
+from . import clock, models, schemas, warnings
 from .addresses import address_request
 from .api import address_by_legacy_request_id, get_session, inmate_by_legacy_request_id
 from .base import app
@@ -194,6 +195,24 @@ def has_rows(
     )
 
 
+def processed_after_edit(request: models.Request, action: str) -> datetime.date:
+    """The processed date ``request`` has once edited to ``action``.
+
+    A Tossed request that becomes Filled is packed now, so it gets today
+    (``clock.today``, the server's zone): the derived shipment links
+    (``ibp/shipment_links.py``) and the delivery latency start from the
+    processed date, and the old one could link it to a box that shipped
+    before it was filled. Any other edit keeps the date. Only edits use
+    this: a new request's processed date comes from the client.
+    """
+    if (
+        action == schemas.ActionEnum.FILLED.value
+        and request.action != schemas.ActionEnum.FILLED.value
+    ):
+        return clock.today()
+    return request.date_processed
+
+
 @app.put("/requests/{code}", response_model=schemas.Request)
 async def update_request(
     code: str,
@@ -206,7 +225,9 @@ async def update_request(
 
     The action goes through ``models.Request.set_action`` with the inmate's
     unit now: a Tossed request that becomes Filled records it, a Filled one
-    keeps what it recorded, a Tossed one has none. A Filled request with
+    keeps what it recorded, a Tossed one has none. A Tossed request that
+    becomes Filled is also processed today (``processed_after_edit``); no
+    other edit changes the processed date. A Filled request with
     books can't become Tossed, under the same rules as ``delete_request``
     (409: books recorded, or any ever registered on the portal). Saving the
     values it has changes nothing. ``contents_revision`` doesn't change: the
@@ -232,6 +253,7 @@ async def update_request(
             raise await books_conflict(session, key, "tossed")
 
         request.date_postmarked = request_data.date_postmarked
+        request.date_processed = processed_after_edit(request, action)
         request.set_action(action, request.inmate.unit_name)
         await session.flush()
         logger.debug("updated request")

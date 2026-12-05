@@ -168,6 +168,51 @@ def test_tossed_stays_without_a_unit(client, seeded):
     assert stored(seeded, TOSSED) == ("2026-09-25", "Tossed", None, False, 0)
 
 
+# --- The processed date ------------------------------------------------------------
+
+PROCESSED = datetime.date(2026, 10, 2)
+LATER = datetime.date(2026, 11, 15)
+
+
+def processed(api_db, code: str) -> str:
+    """A stored request's processed date."""
+    index = int(code.rsplit("-", 1)[1])
+    with api_db() as session:
+        request = session.get(models.Request, ("Texas", 12345, index))
+        assert request is not None
+        return request.date_processed.isoformat()
+
+
+@pytest.mark.parametrize("today", [PROCESSED, LATER])
+def test_tossed_to_filled_is_processed_today(client, seeded, monkeypatch, today):
+    """A Tossed request that becomes Filled is packed now, so it is processed
+    today in the server's zone: on the day it was recorded nothing shows, on
+    a later day the date moves so shipment links start from it."""
+    monkeypatch.setattr(clock, "today", lambda: today)
+    response = edit(client, TOSSED, date_postmarked="2026-09-20", action="Filled")
+    assert response.status_code == 200
+    assert response.json()["date_processed"] == today.isoformat()
+    assert processed(seeded, TOSSED) == today.isoformat()
+
+
+@pytest.mark.parametrize(
+    "code, body",
+    [
+        (FILLED, {"date_postmarked": "2026-08-30", "action": "Filled"}),
+        (FILLED, {"date_postmarked": "2026-09-01", "action": "Tossed"}),
+        (TOSSED, {"date_postmarked": "2026-09-21", "action": "Tossed"}),
+    ],
+)
+def test_other_edits_keep_the_processed_date(client, seeded, monkeypatch, code, body):
+    """Only a Tossed request becoming Filled is processed again: Filled ->
+    Filled, Filled -> Tossed and Tossed -> Tossed keep the date."""
+    monkeypatch.setattr(clock, "today", lambda: LATER)
+    response = edit(client, code, **body)
+    assert response.status_code == 200
+    assert response.json()["date_processed"] == PROCESSED.isoformat()
+    assert processed(seeded, code) == PROCESSED.isoformat()
+
+
 # --- Books ----------------------------------------------------------------------
 
 
