@@ -102,8 +102,10 @@ when it is listed, so after a release that changes unit matching or the
 keys (`ibp/unit_places.py`, `ibp/unit_matching.py`, `ibp/label_reading.py`,
 `ibp/facilities.py`), or after fixing units' names or addresses, every
 label must be read again. The release that added facility keys needs this
-once after its upgrade: until then every label older than 35 days has no
-key, and the shipping digest counts it as not sorted. `--since <date>` lists every label bought from
+once after its upgrade: until then every label with no unit bought more
+than 35 days before it has no key, and the shipping digest counts it as not
+sorted (a unit-matched label needs no key). A label whose address has no
+valid 5-digit ZIP gets no key from any re-read. `--since <date>` lists every label bought from
 that date on, then fetches by id each stored label bought since then that
 the listing missed (the listing goes by when the EasyPost shipment was
 created, which can be before the label was bought; the summary counts them

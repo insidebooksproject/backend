@@ -89,8 +89,10 @@ to be run again. The one-off container is labelled
 - After the upgrade that added facility keys, the `--since` re-sync
   ([Re-evaluating every label's
   unit](../shipment-sync/README.md#re-evaluating-every-labels-unit)):
-  until then every label older than 35 days has no key, and the digest
-  counts it as not sorted (`lines.uncategorized.unkeyed`).
+  until then every label with no unit bought more than 35 days before the
+  upgrade has no key, and the digest counts it as not sorted
+  (`lines.uncategorized.unkeyed`). A label with no unit whose address has no
+  valid 5-digit ZIP stays unkeyed after it too: no re-read can key it.
 
 ## Install
 
