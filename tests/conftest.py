@@ -25,6 +25,14 @@ DROP_REQUEST_UNIT_COLUMNS = [
 # Added by the migration after that; tests building an older schema with the
 # shipment tables drop it.
 DROP_EVER_SCANNED = "ALTER TABLE shipments DROP COLUMN ever_scanned"
+# Added by the migration after that; tests building an older schema with the
+# shipment tables drop them (the index first: SQLite can't drop an indexed
+# column).
+DROP_FACILITY_REGISTRY = [
+    "DROP INDEX ix_shipments_facility_key",
+    "ALTER TABLE shipments DROP COLUMN facility_key",
+    "DROP TABLE facilities",
+]
 
 if str(TOPLEVEL) not in sys.path:
     sys.path.insert(0, str(TOPLEVEL))

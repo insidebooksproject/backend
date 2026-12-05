@@ -83,9 +83,8 @@ EXPECTED = {label_id: scanned for label_id, _, _, scanned in LABELS}
 EVENTS = sum(len(events) for _, _, events, _ in LABELS)
 
 
-def test_migration_is_the_only_head_after_request_units():
-    """The revision is the single head, right after the request unit one."""
-    assert head_revision() == "f4c2a8e6b1d3"
+def test_migration_follows_request_units():
+    """The revision comes right after the request unit one."""
     source = MIGRATION.read_text(encoding="utf-8")
     assert "down_revision: Union[str, None] = 'e9b3d7a1c5f2'" in source
     assert db_bootstrap.PRE_EVER_SCANNED_REVISION == "e9b3d7a1c5f2"

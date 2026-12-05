@@ -68,6 +68,9 @@ PRE_REQUEST_UNIT_REVISION = "a3c8e6f2d9b4"
 # Last revision before shipments.ever_scanned was added; it adds the request
 # unit columns.
 PRE_EVER_SCANNED_REVISION = "e9b3d7a1c5f2"
+# Last revision before the facilities table and shipments.facility_key were
+# added; it adds shipments.ever_scanned.
+PRE_FACILITY_REVISION = "f4c2a8e6b1d3"
 
 _SYNC_SCHEME_MAPPING = {
     "postgresql+asyncpg": "postgresql",
@@ -159,11 +162,13 @@ def backfill_ever_scanned(url: str) -> int:
 def built_revision(columns: set[str]) -> str:
     """The newest revision a create_all schema with the shipment tables has
     every column of."""
-    if "shipments.ever_scanned" in columns:
-        return "head"
-    if "requests.unit_recorded" in columns:
+    if "requests.unit_recorded" not in columns:
+        return PRE_REQUEST_UNIT_REVISION
+    if "shipments.ever_scanned" not in columns:
         return PRE_EVER_SCANNED_REVISION
-    return PRE_REQUEST_UNIT_REVISION
+    if "shipments.facility_key" not in columns:
+        return PRE_FACILITY_REVISION
+    return "head"
 
 
 def adopt_create_all_schema(
@@ -177,7 +182,7 @@ def adopt_create_all_schema(
     """
     if "shipments" in tables:
         # Schema was created by Base.metadata.create_all from the current
-        # models (with shipments.ever_scanned) or from older ones. Adopt it
+        # models (with shipments.facility_key) or from older ones. Adopt it
         # before the race and sex data migration and run that, then stamp
         # the schema migrations after it that create_all already built, and
         # replay the rest (which also backfills ever_scanned).
@@ -293,10 +298,17 @@ REPAIRABLE_COLUMNS = {
     "requests.unit_name": PRE_REQUEST_UNIT_REVISION,
     "requests.unit_recorded": PRE_REQUEST_UNIT_REVISION,
     "shipments.ever_scanned": PRE_EVER_SCANNED_REVISION,
+    # Refilled by a shipment sync with --since. The facilities table is not
+    # here: its decisions can't be rebuilt, so losing it fails loudly.
+    "shipments.facility_key": PRE_FACILITY_REVISION,
 }
 # Those revisions, oldest first: replaying from the oldest one needed
 # replays the later ones too, each adding only what is missing.
-REPAIR_ORDER = [PRE_REQUEST_UNIT_REVISION, PRE_EVER_SCANNED_REVISION]
+REPAIR_ORDER = [
+    PRE_REQUEST_UNIT_REVISION,
+    PRE_EVER_SCANNED_REVISION,
+    PRE_FACILITY_REVISION,
+]
 
 
 def missing_columns(url: str) -> set[str]:
@@ -341,7 +353,10 @@ def check_columns(config: Config, url: str) -> None:
     A column a half-run upgrade or downgrade left missing is restored by
     replaying its revision, whose upgrade adds only what is missing, except
     ``shipments.ever_scanned`` with labels stored (``refuse_lost_scans``);
-    any other missing column fails the bootstrap loudly.
+    any other missing column (a ``facilities`` one, whose decisions can't be
+    rebuilt, included) fails the bootstrap loudly. A restored
+    ``shipments.facility_key`` is empty until a shipment sync with
+    ``--since`` refills it.
     """
     missing = missing_columns(url)
     if "shipments.ever_scanned" in missing:
@@ -350,9 +365,14 @@ def check_columns(config: Config, url: str) -> None:
         needed = {REPAIRABLE_COLUMNS[column] for column in missing}
         revision = next(rev for rev in REPAIR_ORDER if rev in needed)
         logger.warning(
-            "Schema at head lacks %s; replaying from %s to restore it.",
+            "Schema at head lacks %s; replaying from %s to restore it%s.",
             ", ".join(sorted(missing)),
             revision,
+            (
+                "; re-run the shipment sync with --since to fill it"
+                if "shipments.facility_key" in missing
+                else ""
+            ),
         )
         command.stamp(config, revision)
         command.upgrade(config, "head")
