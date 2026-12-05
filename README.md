@@ -459,7 +459,11 @@ line on stderr. The definitions (dates local):
   `boxes` (bulk) and `unsorted` (other).
 - `people_packages`: the distinct requests linked (`unit_session`) to the
   month's mailed TDCJ boxes; a request linked to two boxes of its session
-  counts once.
+  counts once. `postage_per_person_package` is the postage of the
+  `linked_boxes` (the boxes with at least one such link) over it: a box
+  with none (a `tdcj` facility key's, which has no unit to link by, or one
+  no request was linked to) is left out of that figure, not of the boxes'
+  totals.
 - A shipping session is a date with at least one mailed label.
 - Returns: labels, bought whenever, whose earliest `return_to_sender` event
   falls in the month, whether or not a delivery came before it (a facility
@@ -492,7 +496,8 @@ The document, with each amount shown as `{...}` (invented figures):
              "shipping_sessions": {"count": 3, "avg_packages": "6.3", "avg_lb": "23.2"}},
   "lines": {
     "tdcj": {..., "individual": {...},
-             "boxes": {..., "people_packages": 12, "postage_per_person_package": "7.95"},
+             "boxes": {..., "people_packages": 12, "linked_boxes": 2,
+                       "postage_per_person_package": "7.95"},
              "unsorted": {...}},
     "federal": {...}, "county_jail": {...}, "ice": {...},
     "everywhere_else": {..., "by_category": {"state_prison": 1, "other_institution": 0, "private": 1}},

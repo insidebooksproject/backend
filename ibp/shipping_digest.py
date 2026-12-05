@@ -36,7 +36,11 @@ The definitions (dates are local, ``clock.TIMEZONE``):
   (``boxes``) and ``other`` (``unsorted``).
 - People's packages in the boxes: the distinct requests linked
   (``unit_session``) to the month's mailed TDCJ boxes; a request linked to
-  several boxes of its session counts once.
+  several boxes of its session counts once. Postage per person's package is
+  the postage of the boxes with such a link (``linked_boxes`` of them) over
+  that count: a box with none (a ``tdcj`` facility key's box, which has no
+  unit to link by, or a box no request was linked to) carries nobody
+  counted, so its postage would only inflate the figure.
 - A shipping session is a local date with at least one mailed label.
 - Returns in the month: labels, whenever bought, whose earliest
   ``return_to_sender`` event falls in the month, whether or not a delivery
@@ -231,19 +235,32 @@ def returned_in(shipment: models.Shipment, month: Month) -> bool:
     return bool(times) and month.first <= local_date(min(times)) <= month.last
 
 
-def people_packages(session: Session, box_ids: Iterable[int]) -> int:
+class People(NamedTuple):
+    """The requests linked to some boxes, and the boxes linked to any."""
+
+    packages: int
+    boxes: frozenset[int]
+
+
+def people_packages(session: Session, box_ids: Iterable[int]) -> People:
     """How many distinct requests are linked (``unit_session``) to the
-    boxes ``box_ids``."""
+    boxes ``box_ids``, and which of those boxes have such a link."""
     ids = sorted(set(box_ids))
     if not ids:
-        return 0
+        return People(0, frozenset())
     link = models.PackageShipment
     rows = session.execute(
-        sa.select(link.inmate_jurisdiction, link.inmate_id, link.request_index)
-        .where(link.basis == "unit_session", link.shipment_id.in_(ids))
-        .distinct()
+        sa.select(
+            link.inmate_jurisdiction,
+            link.inmate_id,
+            link.request_index,
+            link.shipment_id,
+        ).where(link.basis == "unit_session", link.shipment_id.in_(ids))
     ).all()
-    return len(rows)
+    return People(
+        packages=len({tuple(row[:3]) for row in rows}),
+        boxes=frozenset(row[3] for row in rows),
+    )
 
 
 # --- routing -------------------------------------------------------------------
@@ -333,7 +350,8 @@ class MonthFigures:
     # (line, part) -> totals of the mailed labels (see ``destination``)
     parts: dict[tuple[str, str], Totals] = dataclasses.field(default_factory=dict)
     undecided_keys: set[str] = dataclasses.field(default_factory=set)
-    box_ids: set[int] = dataclasses.field(default_factory=set)
+    # the mailed TDCJ boxes' ids and postage (None if unknown)
+    boxes: dict[int, Optional[int]] = dataclasses.field(default_factory=dict)
     # refunded_unscanned, refunded_scanned, unscanned, unscanned_recent
     not_counted: dict[str, Totals] = dataclasses.field(default_factory=dict)
     quality: Counter[str] = dataclasses.field(default_factory=Counter)
@@ -388,25 +406,26 @@ def month_figures(
         if (line, part) == (UNCATEGORIZED, UNDECIDED):
             figures.undecided_keys.add(shipment.facility_key or "")
         if (line, part) == ("tdcj", "boxes"):
-            figures.box_ids.add(shipment.id)
+            figures.boxes[shipment.id] = shipment.cost_cents
     return figures
 
 
 # --- the document --------------------------------------------------------------
 
 
-def lines_json(figures: MonthFigures, people: int) -> dict[str, Any]:
+def lines_json(figures: MonthFigures, people: People) -> dict[str, Any]:
     """The ``lines`` block: every destination line and its parts."""
-    boxes = figures.part("tdcj", "boxes")
+    linked_postage = sum(figures.boxes[box] or 0 for box in people.boxes)
     lines: dict[str, Any] = {
         "tdcj": {
             **figures.line("tdcj").amount(),
             "individual": figures.part("tdcj", "individual").amount(),
             "boxes": {
-                **boxes.amount(),
-                "people_packages": people,
+                **figures.part("tdcj", "boxes").amount(),
+                "people_packages": people.packages,
+                "linked_boxes": len(people.boxes),
                 "postage_per_person_package": rounded(
-                    boxes.postage_cents, 100 * people, 2
+                    linked_postage, 100 * people.packages, 2
                 ),
             },
             "unsorted": figures.part("tdcj", "unsorted").amount(),
@@ -495,7 +514,7 @@ def build_digest(
     figures = month_figures(
         within(stored.labels, month.first, month.last), stored.facilities, now
     )
-    people = people_packages(session, figures.box_ids)
+    people = people_packages(session, figures.boxes)
     before = mailed_tally(within(stored.labels, previous.first, previous.last))
     year = mailed_tally(within(stored.labels, year_start, month.last))
     month_ended = clock.today(now) > month.last

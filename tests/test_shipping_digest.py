@@ -295,7 +295,7 @@ def test_a_request_in_two_boxes_counts_once(api_db, reader):
         assert rebuild_links(session, NOW) == 4
     boxes = digest(reader)["lines"]["tdcj"]["boxes"]
     assert boxes["packages"] == 2
-    assert boxes["people_packages"] == 2
+    assert (boxes["people_packages"], boxes["linked_boxes"]) == (2, 2)
     assert boxes["postage"] == "32.00"
     assert boxes["postage_per_person_package"] == "16.00"
 
@@ -332,6 +332,41 @@ def test_people_packages_are_session_links_to_mailed_boxes(api_db, reader):
         session.commit()
     boxes = digest(reader)["lines"]["tdcj"]["boxes"]
     assert (boxes["packages"], boxes["people_packages"]) == (2, 2)
+    assert boxes["linked_boxes"] == 2
+    assert boxes["postage_per_person_package"] == "5.00"
+
+
+def test_postage_per_person_package_is_over_linked_boxes(api_db, reader):
+    """A box no request is linked to (here a ``tdcj`` facility key's, with
+    no unit to link by) adds to the boxes' postage but not to the postage
+    per person's package."""
+    with api_db() as session:
+        add_unit(session, "BETA")
+        for inmate in (3001, 3002):
+            add_inmate(session, inmate, "BETA")
+            add_request(session, inmate, 1, "2026-11-09")
+        mailed(
+            session,
+            "2026-11-10T18:00",
+            "bulk",
+            unit_jurisdiction="Texas",
+            unit_name="BETA",
+            cost_cents=1000,
+        )
+        add_facility(session, "00000000000000cc", "tdcj", facility_name="Beta Unit")
+        mailed(
+            session,
+            "2026-11-10T18:00",
+            "bulk",
+            facility_key="00000000000000cc",
+            cost_cents=2000,
+        )
+        session.commit()
+    with api_db() as session, session.begin():
+        rebuild_links(session, NOW)
+    boxes = digest(reader)["lines"]["tdcj"]["boxes"]
+    assert (boxes["packages"], boxes["postage"]) == (2, "30.00")
+    assert (boxes["people_packages"], boxes["linked_boxes"]) == (2, 1)
     assert boxes["postage_per_person_package"] == "5.00"
 
 
@@ -405,6 +440,7 @@ def test_an_empty_month(api_db, reader):
     assert found["lines"]["tdcj"]["boxes"] == {
         **empty,
         "people_packages": 0,
+        "linked_boxes": 0,
         "postage_per_person_package": None,
     }
     assert found["lines"]["ice"] == empty
