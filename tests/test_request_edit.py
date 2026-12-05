@@ -446,6 +446,27 @@ def test_validate_warns_of_a_future_postmark_and_the_inmate(client, seeded):
     assert warnings["entry_age"].startswith("Data entry for Texas inmate #00012345")
 
 
+def test_validate_warns_of_a_postmark_after_processing(client, seeded, monkeypatch):
+    """An edit's postmark after the request's processed date is warned about;
+    a Tossed request becoming Filled is compared with today, the processed
+    date the edit gives it, and a future postmark keeps its own warning."""
+    monkeypatch.setattr(clock, "today", lambda: LATER)
+    warnings = validate(client, FILLED, date_postmarked="2026-10-05", action="Filled")
+    assert warnings["postmarkdate"] == (
+        "The postmark date is after the request was processed (2026-10-02)."
+    )
+    warnings = validate(client, FILLED, date_postmarked="2026-10-02", action="Tossed")
+    assert warnings["postmarkdate"] is None
+    warnings = validate(client, TOSSED, date_postmarked="2026-10-05", action="Tossed")
+    assert warnings["postmarkdate"] == (
+        "The postmark date is after the request was processed (2026-10-02)."
+    )
+    warnings = validate(client, TOSSED, date_postmarked="2026-10-05", action="Filled")
+    assert warnings["postmarkdate"] == "Only 34 days since last postmark."
+    warnings = validate(client, FILLED, date_postmarked="2026-11-16", action="Filled")
+    assert warnings["postmarkdate"] == "The postmark date is in the future."
+
+
 def test_validate_writes_nothing(client, seeded):
     """Validating an edit doesn't make it."""
     validate(client, FILLED, date_postmarked="2026-08-01", action="Tossed")

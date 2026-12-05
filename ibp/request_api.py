@@ -271,7 +271,9 @@ async def validate_request_update(
     Like ``POST /inmates/{jurisdiction}/{inmate_id}/requests/validate``, but
     the postmark date is compared only with the inmate's requests recorded
     before this one (``warnings.request``): the warning is the one the
-    request would have had if it had been recorded with this date.
+    request would have had if it had been recorded with this date. It also
+    warns of a postmark after the processed date the edit would leave
+    (``processed_after_edit``).
     """
     request = await load_request(
         session,
@@ -281,7 +283,12 @@ async def validate_request_update(
     inmate = request.inmate
     return schemas.RequestValidationWarnings(
         **warnings.inmate(inmate),
-        **warnings.request(inmate, request_data.date_postmarked, request.index),
+        **warnings.request(
+            inmate,
+            request_data.date_postmarked,
+            editing=request.index,
+            processed=processed_after_edit(request, request_data.action.value),
+        ),
     )
 
 

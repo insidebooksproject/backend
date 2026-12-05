@@ -70,6 +70,7 @@ def _request_postmarkdate_warning(
     inmate_: models.Inmate,
     postmarkdate: datetime.date,
     editing: typing.Optional[int] = None,
+    processed: typing.Optional[datetime.date] = None,
 ) -> typing.Iterable[typing.Tuple[str, str]]:
     """Yield a postmarkdate warning about a request if any.
 
@@ -78,6 +79,8 @@ def _request_postmarkdate_warning(
     recorded before it, so the warning is the one it would have had if it
     had been recorded with this date: compared with itself or with a request
     recorded since, every edit of an older request would warn the same way.
+    An edit also gives the request's processed date (``processed``), which
+    the postmark can't be after.
     """
 
     key = "postmarkdate"
@@ -87,6 +90,15 @@ def _request_postmarkdate_warning(
     # is the date in the configured time zone ([server] timezone).
     if postmarkdate > clock.today():
         yield key, "The postmark date is in the future."
+        return
+
+    # At intake both dates are at most today, but an edit days later could
+    # give a postmark after the day the letter was processed.
+    if processed is not None and postmarkdate > processed:
+        yield key, (
+            "The postmark date is after the request was processed "
+            f"({processed.isoformat()})."
+        )
         return
 
     def was_filled(request_):
@@ -117,13 +129,17 @@ def request(
     inmate_: models.Inmate,
     postmarkdate: datetime.date,
     editing: typing.Optional[int] = None,
+    processed: typing.Optional[datetime.date] = None,
 ) -> dict[str, str]:
     """Generate warnings about a given request.
 
-    For a new request ``editing`` is None; for an edit it is the index of the
-    request being edited, which is compared only with the requests recorded
-    before it.
+    For a new request ``editing`` and ``processed`` are None; for an edit
+    ``editing`` is the index of the request being edited, which is compared
+    only with the requests recorded before it, and ``processed`` the
+    processed date it will have, which the postmark mustn't be after.
     """
     return dict(
-        itertools.chain(_request_postmarkdate_warning(inmate_, postmarkdate, editing))
+        itertools.chain(
+            _request_postmarkdate_warning(inmate_, postmarkdate, editing, processed)
+        )
     )

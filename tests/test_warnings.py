@@ -144,3 +144,34 @@ def test_edit_keeps_the_future_postmark_warning():
     inmate_ = _inmate_with_requests(("Filled", _days_ago(10)))
     result = warnings.request(inmate_, _days_ago(-1), editing=0)
     assert result == {"postmarkdate": FUTURE_POSTMARK}
+
+
+def test_edit_warns_of_a_postmark_after_processing():
+    """An edit's postmark after the processed date it gives is warned about,
+    before the spacing checks; on or before that day it isn't."""
+    inmate_ = _inmate_with_requests(
+        ("Filled", _days_ago(40)), ("Filled", _days_ago(10))
+    )
+    result = warnings.request(inmate_, _days_ago(5), editing=1, processed=_days_ago(8))
+    assert result == {
+        "postmarkdate": "The postmark date is after the request was processed "
+        f"({_days_ago(8).isoformat()})."
+    }
+    result = warnings.request(inmate_, _days_ago(8), editing=1, processed=_days_ago(8))
+    assert result == {"postmarkdate": "Only 32 days since last postmark."}
+
+
+def test_edit_future_postmark_says_future_not_processed():
+    """A future postmark is after any processed date too; the future warning
+    is the more specific one."""
+    inmate_ = _inmate_with_requests(("Filled", _days_ago(10)))
+    result = warnings.request(
+        inmate_, _days_ago(-1), editing=0, processed=_days_ago(10)
+    )
+    assert result == {"postmarkdate": FUTURE_POSTMARK}
+
+
+def test_new_request_has_no_processed_check():
+    """Creation passes no processed date, so its warnings are unchanged."""
+    inmate_ = _inmate_with_requests(("Filled", _days_ago(100)))
+    assert not warnings.request(inmate_, _days_ago(5))

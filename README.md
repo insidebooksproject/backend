@@ -189,27 +189,30 @@ not in the tables is stored unchanged and logged as a warning.
 
 `PUT /requests/{code}` with `{"date_postmarked": "YYYY-MM-DD", "action":
 "Filled" | "Tossed"}` (both required, the date as exactly that text; any
-other field, the processed date included, is a 422) corrects a request's postmark date and action and
-returns the request as `POST /inmates/{jurisdiction}/{inmate_id}/requests`
-does. It saves deleting a request and adding a new one, which gets a new
-index and so orphans a label already printed; the label shows neither
-field, so it stays valid. A request that becomes Filled records the
-inmate's unit now, one that stays Filled keeps the unit it recorded, and a
-Tossed one has none (`models.Request.set_action`). A Tossed request that
-becomes Filled is packed now, so its processed date becomes today in the
-server's zone, where the shipment links and the delivery latency start; no
-other edit changes the processed date. A Filled request with books can't
-become Tossed (409), under the same rules as deleting it: delete
-the books first, and one with any book ever registered on the portal can't
-be tossed at all. `contents_revision` doesn't change. A future postmark is
-only a warning, as when a request is added.
+other field, the processed date included, is a 422) corrects a request's
+postmark date and action and returns the request as
+`POST /inmates/{jurisdiction}/{inmate_id}/requests` does. It saves deleting
+a request and adding a new one, which gets a new index and so orphans a
+label already printed; the label shows neither field, so it stays valid. A
+request that becomes Filled records the inmate's unit now, one that stays
+Filled keeps the unit it recorded, and a Tossed one has none
+(`models.Request.set_action`). A Tossed request that becomes Filled is
+packed now, so its processed date becomes today in the server's zone, where
+the shipment links and the delivery latency start; no other edit changes
+the processed date. A Filled request with books can't become Tossed (409),
+under the same rules as deleting it: delete the books first, and one with
+any book ever registered on the portal can't be tossed at all.
+`contents_revision` doesn't change. A future postmark, or one after the
+processed date, is only a warning.
 
 `POST /requests/{code}/validate`, with the same body, returns the warnings
 for the edit before it is saved, like
 `POST /inmates/{jurisdiction}/{inmate_id}/requests/validate`, except that
 the postmark is compared only with the inmate's requests recorded before
 this one, so the warning is the one the request would have had if it had
-been recorded with that date. It writes nothing.
+been recorded with that date, and that a postmark after the processed date
+the edit leaves (today for a Tossed request becoming Filled) is warned
+about. It writes nothing.
 
 The shipment links (`package_shipments`, below) are derived and are not
 changed by an edit: a request tossed or filled by an edit gains or loses its
