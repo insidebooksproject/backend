@@ -416,6 +416,106 @@ gives it. A `private` row keeps only its key, category and decision: no
 name and no address, so a home is asked about once and never shown again.
 The table's checks enforce it.
 
+### Shipping digest
+
+`python -m ibp.shipping_digest --month YYYY-MM` (`ibp/shipping_digest.py`)
+prints one month's packages, weight and postage, split by where they went,
+as one JSON document with every figure of the monthly e-mail already
+computed and formatted. On ibp-server it is run on demand by
+[`scripts/shipping-digest/`](scripts/shipping-digest/README.md)
+(`ibp-shipping-digest report`), by the `/ibp-shipping-digest` skill. It
+only reads: its SQLite connections are `query_only`, and all its reads are
+one transaction, so a sync committing meanwhile is seen entirely or not at
+all. The month must be `YYYY-MM` from 2020 to 2100 and already started in
+`[server] timezone` (else exit 64); a database failure exits 1 with one
+line on stderr. The definitions (dates local):
+
+- A label belongs to the month of its purchase date.
+- Mailed: USPS was seen handling it (`ever_scanned`, or a scanned status or
+  event), refunded or not. Left out, under `not_counted`: a label refunded
+  (or with a refund asked for) and never scanned, and one never scanned
+  with no refund; `unscanned_recent` is the part of the latter bought under
+  7 days ago, which may still be scanned. The month is `complete` once it
+  has ended and that is 0.
+- Each label's weight is rounded to tenths of an ounce, then added up;
+  postage is in cents. A label with no weight or postage adds 0 and is
+  counted in `data_quality`. Every sum is an exact integer
+  (`weight_tenths_oz`, `postage_cents`), so the lines add up to the total
+  exactly. The strings are rounded half up from those integers at the end,
+  with thousands separators: pounds (tenths / 160) and averages per package
+  to 1 decimal, dollars and postage per pound to 2. A string whose divisor
+  would be 0 (an average of no packages) is null.
+- A mailed label's line: TDCJ if its unit is a Texas one, Federal if a
+  federal one; else its facility key's category ([Facility
+  keys](#facility-keys)). A key not decided yet (or with no row) is
+  `uncategorized.undecided`, a label with no key `uncategorized.unkeyed`
+  (stored before keys existed and not re-synced, or with no valid ZIP).
+  TDCJ labels, a `tdcj` key's included, split by kind: `individual`,
+  `boxes` (bulk) and `unsorted` (other).
+- `people_packages`: the distinct requests linked (`unit_session`) to the
+  month's mailed TDCJ boxes; a request linked to two boxes of its session
+  counts once.
+- A shipping session is a date with at least one mailed label.
+- Returns: labels, bought whenever, whose earliest `return_to_sender` event
+  falls in the month, whether or not a delivery came before it (a facility
+  that took a package and then refused it). They stay in their own month's
+  mailed figures. Each is named by its unit's display name (else the
+  unit's name) or its institution's name; a private, undecided or unkeyed
+  one is counted as `unnamed`.
+- `previous_month` and `year_to_date` (January 1 to the month's last day)
+  are the mailed figures, worked out the same way; `change` is this month
+  minus the previous one, signed (`"+12"`, `"-3.4"`; `"0.00"` when equal).
+- `data_starts` and `data_ends` are the dates of the oldest and newest
+  stored labels.
+
+Every amount has the same keys:
+
+```json
+{"packages": 19, "weight_tenths_oz": 11142, "postage_cents": 22677,
+ "weight_lb": "69.6", "postage": "226.77", "avg_lb": "3.7",
+ "avg_postage": "11.94", "postage_per_lb": "3.26"}
+```
+
+The document, with each amount shown as `{...}` (invented figures):
+
+```json
+{
+  "schema": 1, "month": "2026-11", "timezone": "America/Chicago",
+  "generated_at": "2026-12-04T18:00:00Z", "month_ended": true, "complete": true,
+  "data_starts": "2025-11-01", "data_ends": "2026-12-03",
+  "mailed": {...,
+             "shipping_sessions": {"count": 3, "avg_packages": "6.3", "avg_lb": "23.2"}},
+  "lines": {
+    "tdcj": {..., "individual": {...},
+             "boxes": {..., "people_packages": 12, "postage_per_person_package": "7.95"},
+             "unsorted": {...}},
+    "federal": {...}, "county_jail": {...}, "ice": {...},
+    "everywhere_else": {..., "by_category": {"state_prison": 1, "other_institution": 0, "private": 1}},
+    "uncategorized": {..., "undecided": {..., "keys": 1}, "unkeyed": {...}}
+  },
+  "returns": {..., "by_facility": [{"name": "Example County Jail", "line": "county_jail", "returns": 1}],
+              "unnamed": 0},
+  "previous_month": {"month": "2026-10", "mailed": {...},
+                     "change": {"packages": "+16", "weight_lb": "+65.4", "postage": "+204.67"}},
+  "year_to_date": {"from": "2026-01-01", "through": "2026-11-30", "mailed": {...},
+                   "shipping_sessions": {"count": 7, "avg_packages": "3.3", "avg_lb": "10.8"}},
+  "not_counted": {"refunded_unscanned": {"labels": 1, "postage_cents": 610},
+                  "unscanned": {"labels": 0, "postage_cents": 0}, "unscanned_recent": 0},
+  "data_quality": {"labels_without_weight": 1, "labels_without_postage": 0}
+}
+```
+
+`by_category` counts packages; `by_facility` lists every named facility,
+most returns first, then by name. What always holds (and is tested): the
+six lines add up to `mailed`, TDCJ's parts to TDCJ, `undecided` and
+`unkeyed` to `uncategorized`, and `by_category` to `everywhere_else`; the
+mailed and the two `not_counted` labels are every label bought in the
+month; `by_facility` plus `unnamed` is `returns.packages`; the year to date
+is at least the month (the same in January); a session count is at most
+its packages, and 0 only with none. The document holds no facility key,
+address line or recipient: names appear only for units and decided
+institutions.
+
 ### Postmark to delivery
 
 `GET /metrics/delivery-latency` (`ibp/delivery_latency.py`) gives, for the
