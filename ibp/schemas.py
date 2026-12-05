@@ -1,6 +1,7 @@
 """IBP pydantic schemas."""
 
 import datetime
+import re
 import unicodedata
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional
@@ -157,16 +158,35 @@ class UnitUpdate(BaseModel):
     shipping_method: Optional[ShippingMethodEnum] = None
 
 
+ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+
+
+def iso_date_text(value: Any) -> Any:
+    """Accept only a ``YYYY-MM-DD`` string, before pydantic parses it.
+
+    Pydantic's date parsing is lax: it takes ``0`` (1970-01-01), a numeric
+    string as a Unix time and a timestamp such as ``2026-09-01T00:00:00``,
+    so a caller's numeric default could silently overwrite a real postmark.
+    """
+    if not isinstance(value, str) or not ISO_DATE.fullmatch(value):
+        raise PydanticCustomError("iso_date", "Must be a date as YYYY-MM-DD.")
+    return value
+
+
+IsoDate = Annotated[datetime.date, BeforeValidator(iso_date_text)]
+
+
 class RequestUpdate(BaseModel):
     """Schema for editing a request (``PUT /requests/{code}``).
 
     Both fields are required and nothing else is taken (422): the processed
-    date, index and legacy number are not editable.
+    date, index and legacy number are not editable. The postmark must be a
+    ``YYYY-MM-DD`` string (``iso_date_text``).
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    date_postmarked: datetime.date
+    date_postmarked: IsoDate
     action: ActionEnum
 
 

@@ -302,18 +302,39 @@ def test_unknown_request(client, seeded, method, code):
         {**FILLED_BODY, "action": "Lost"},
         {**FILLED_BODY, "date_postmarked": "not a date"},
         {**FILLED_BODY, "date_postmarked": None},
+        {**FILLED_BODY, "date_postmarked": 0},
+        {**FILLED_BODY, "date_postmarked": 1788220800},
+        {**FILLED_BODY, "date_postmarked": "1788220800"},
+        {**FILLED_BODY, "date_postmarked": "2026-09-01T00:00:00"},
+        {**FILLED_BODY, "date_postmarked": "2026-9-1"},
+        {**FILLED_BODY, "date_postmarked": "2026-09-31"},
     ],
 )
 @pytest.mark.parametrize("suffix", ["", "/validate"])
 def test_invalid_bodies(client, seeded, body, suffix):
     """Unknown fields (the processed date included), missing and invalid ones
-    are a 422, and nothing is written."""
+    are a 422, and nothing is written. The postmark must be a YYYY-MM-DD
+    string: pydantic alone would take a number or a numeric string as a Unix
+    time and a timestamp as its date."""
     before = stored(seeded, FILLED)
     response = client.request(
         "put" if not suffix else "post", f"/requests/{FILLED}{suffix}", json=body
     )
     assert response.status_code == 422
     assert stored(seeded, FILLED) == before
+
+
+@pytest.mark.parametrize("suffix", ["", "/validate"])
+def test_iso_date_is_accepted(client, seeded, suffix):
+    """A YYYY-MM-DD postmark still goes through the strict check."""
+    response = client.request(
+        "put" if not suffix else "post",
+        f"/requests/{FILLED}{suffix}",
+        json={**FILLED_BODY, "date_postmarked": "2026-08-31"},
+    )
+    assert response.status_code == 200
+    if not suffix:
+        assert stored(seeded, FILLED)[0] == "2026-08-31"
 
 
 # --- Warnings for an edit ------------------------------------------------------
