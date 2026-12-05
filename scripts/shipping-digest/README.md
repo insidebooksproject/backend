@@ -1,0 +1,109 @@
+# Shipping digest
+
+On-demand tool on ibp-server for the monthly shipping digest: one month's
+packages, weight and postage by destination (see [Shipping
+digest](../../README.md#shipping-digest)), and the facility registry that
+sorts labels with no unit into those destinations (see [Facility
+keys](../../README.md#facility-keys)).
+
+`ibp-shipping-digest` runs `python -m ibp.shipping_digest` or `python -m
+ibp.facility_registry` in a one-off backend container (`docker compose run
+--rm` in `/srv/ibp`), so it uses the deployed image and database. Python 3
+stdlib only. There is no timer and no Healthchecks check: the
+`/ibp-shipping-digest` skill (meta repo) runs it on demand, over SSH.
+
+## Commands
+
+Stdout is always one JSON document (nothing on a failure); compose, the
+database bootstrap and errors write to stderr.
+
+| Command | Runs | Prints |
+|---|---|---|
+| `report --month YYYY-MM` | `ibp.shipping_digest` (reads only) | the month's digest |
+| `undecided [--limit N] [--no-address]` | `ibp.facility_registry` | the undecided keys with labels, most mailed postage first (`--limit` 1 to 500, default 100), each with its newest label's address as EasyPost has it now, unless `--no-address` |
+| `decide KEY CATEGORY --by BY [--name NAME] [--note NOTE]` | `ibp.facility_registry` | `{"decided": row}` |
+| `change KEY CATEGORY --by BY [--name NAME] [--note NOTE]` | `ibp.facility_registry` | `{"changed": ..., "facility": row}` |
+| `show KEY` | `ibp.facility_registry` | `{"facility": row}` with what its labels mailed |
+| `list [--category CATEGORY]` | `ibp.facility_registry` | `{"count": n, "facilities": [row]}`, the decided keys |
+
+Every argument is checked by the wrapper before anything runs, against the
+same rules as `ibp/facilities.py` and `ibp/shipping_digest.py`: `--month`
+is `YYYY-MM` from 2020 to 2100 and already started (America/Chicago), so a
+month the digest would refuse never starts a container; `KEY` is 16
+lowercase hex digits;
+`CATEGORY` is one of `tdcj`, `federal`, `county_jail`, `ice`,
+`state_prison`, `other_institution`, `private` (and, for `change` only,
+`undecided`); `--name` (letters, digits, space and `.,&()/-`, up to 80) is
+required for an institution and refused for `private` or `undecided`;
+`--by` is a lowercase name; `--note` is plain text up to 200, for an
+institution only (free text about a home could hold its address). The module's
+command line is rebuilt from the checked values, never passed through.
+
+## Privacy
+
+Only `undecided` shows address lines (company, street, city, state, ZIP),
+read from EasyPost by the label's id at that moment (GET only), so a key
+can be decided; the name line is never read. An address is stored only
+when a decision makes the key an institution, as the facility's plain
+address under the name the decision gives it. A `private` key keeps no
+name, no address and no note, and is never shown with an address again. `report` prints no
+key, address or recipient: only unit and institution names. The one-off
+container runs with Docker's logging driver `none` (a compose override the
+wrapper writes for each run and removes after it), so the address lines
+`undecided` prints reach the caller over the attached stream only and are
+never written to Docker's json-file container log.
+
+## Exit status
+
+- 0: ok.
+- 1: a database or EasyPost failure, or EasyPost's answer didn't fit the
+  key; nothing was written.
+- 2: no EasyPost key, when the command needs one.
+- 3: refused: an unknown key, a key already decided (`decide`) or not
+  decided (`change`), or a decision made meanwhile.
+- 64: a bad argument; nothing ran.
+- 75: the shipment sync's run lock is held; try again in a few minutes.
+
+## Lock
+
+Each run holds the shipment sync's own run lock
+(`~/.local/state/ibp-shipment-sync/run.lock`) for its whole run, reads
+included: the upgrade and rollback blocks in
+[`deploy/pi/README.md`](../../deploy/pi/README.md) hold it while they swap
+`data.db`, and every one-off container runs the database bootstrap first.
+While a sync, an upgrade or a rollback holds it, the wrapper prints "the
+shipment sync's run lock is held" and exits 75 without running anything.
+Meanwhile a sync's timer run finds the lock held and skips that day (the
+next day's run catches up), and an upgrade or rollback block stops and asks
+to be run again. The one-off container is labelled
+`ibp.job=shipping-digest`.
+
+## Requirements
+
+- A backend release with `ibp.shipping_digest` and `ibp.facility_registry`
+  deployed.
+- The shipment sync's key file, `~/.config/ibp-shipment-sync/easypost-api-key`
+  (see [`scripts/shipment-sync/`](../shipment-sync/README.md)), mounted
+  read-only only for `undecided` (without `--no-address`) and for `decide`
+  or `change` to an institution.
+- After the upgrade that added facility keys, the `--since` re-sync
+  ([Re-evaluating every label's
+  unit](../shipment-sync/README.md#re-evaluating-every-labels-unit)):
+  until then every label with no unit bought more than 35 days before the
+  upgrade has no key, and the digest counts it as not sorted
+  (`lines.uncategorized.unkeyed`). A label with no unit whose address has no
+  valid 5-digit ZIP stays unkeyed after it too: no re-read can key it.
+
+## Install
+
+From a checkout of the release's tag, in this directory:
+
+    (
+      set -Eeuo pipefail
+      trap 'echo "NOT INSTALLED: fix the failed step and run this block again" >&2' ERR
+      install -D -m755 ibp-shipping-digest ~/.local/bin/ibp-shipping-digest
+      test -s ~/.config/ibp-shipment-sync/easypost-api-key
+    )
+
+Then check it: `~/.local/bin/ibp-shipping-digest report --month YYYY-MM`
+for last month prints the digest.

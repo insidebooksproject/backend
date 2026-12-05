@@ -481,6 +481,26 @@ class Book(Base):
 
 SHIPMENT_KINDS = ("individual", "bulk", "other")
 LINK_BASES = ("reference", "inmate_number", "unit_session")
+# What kind of place a facility key is (``ibp.facilities``): ``undecided``
+# until a decision, then one of the rest. Only ``undecided`` and ``private``
+# are named in the table's checks, so a category can be added without a
+# table rebuild.
+FACILITY_CATEGORIES = (
+    "undecided",
+    "tdcj",
+    "federal",
+    "county_jail",
+    "ice",
+    "state_prison",
+    "other_institution",
+    "private",
+)
+FacilityCategory = Enum(
+    *FACILITY_CATEGORIES,
+    name="facility_category_enum",
+    native_enum=False,
+    length=30,
+)
 
 
 class Shipment(Base):
@@ -489,7 +509,9 @@ class Shipment(Base):
     ``ibp/shipment_sync.py`` writes these from EasyPost; nothing else does.
     No recipient name or street address is stored: only the inmate number
     parsed from an individual label's addressee line and the unit the label
-    went to, when either can be told. ``reference`` is the label's EasyPost
+    went to, when either can be told, or, for a label with no unit, its
+    ``facility_key``: a hash of its delivery address (``ibp.facilities``),
+    never the address itself. ``reference`` is the label's EasyPost
     reference if it is an ``ibp1:`` tag (see ``shipment_sync.parse_reference``),
     else NULL; the
     ``request_*`` columns are the request it names, without a foreign key
@@ -516,6 +538,10 @@ class Shipment(Base):
 
     unit_jurisdiction: Mapped[Optional[str]] = mapped_column(Jurisdiction)
     unit_name: Mapped[Optional[str]] = mapped_column(String)
+    # Set by the sync only for a label with no unit (NULL otherwise): its
+    # ``facilities`` row says what kind of place it went to. No foreign key,
+    # like the request columns.
+    facility_key: Mapped[Optional[str]] = mapped_column(String(16), index=True)
 
     request_jurisdiction: Mapped[Optional[str]] = mapped_column(Jurisdiction)
     request_inmate_id: Mapped[Optional[int]] = mapped_column(Integer)
@@ -624,6 +650,64 @@ class PackageShipment(Base):
     )
 
     shipment: Mapped["Shipment"] = relationship("Shipment", uselist=False)
+
+
+class Facility(Base):
+    """Sqlalchemy model for one delivery address (``facility_key``) of labels
+    that matched no unit, and what kind of place it is.
+
+    The sync adds a row ``undecided`` the first time it sees a key, with the
+    keyword rules' ``suggested_category``; a decision (the registry command,
+    ``ibp/facility_registry.py``) sets its ``category`` once, and the sync
+    never writes a decided row. A ``private`` row (a home, or anything that
+    is not an institution) holds only its key, category and decision: no
+    name, no address and no note (free text could hold either). An
+    institution's row also holds the facility's name, as the decision gave
+    it, its plain address (``address_line`` is a P.O. box or street in
+    canonical words) and an optional note. The checks keep it so.
+    """
+
+    __tablename__ = "facilities"
+
+    __table_args__ = (
+        CheckConstraint(
+            "(category = 'undecided' AND decided_by IS NULL AND decided_at IS NULL)"
+            " OR (category <> 'undecided' AND decided_by IS NOT NULL"
+            " AND decided_at IS NOT NULL)",
+            name="decision_recorded",
+        ),
+        CheckConstraint(
+            "category NOT IN ('undecided', 'private') OR (facility_name IS NULL"
+            " AND address_line IS NULL AND city IS NULL AND state IS NULL"
+            " AND zip5 IS NULL AND note IS NULL)",
+            name="address_only_for_institutions",
+        ),
+        CheckConstraint(
+            "category IN ('undecided', 'private') OR "
+            "(facility_name IS NOT NULL AND zip5 IS NOT NULL)",
+            name="institution_named",
+        ),
+    )
+
+    facility_key: Mapped[str] = mapped_column(String(16), primary_key=True)
+    category: Mapped[str] = mapped_column(
+        FacilityCategory,
+        nullable=False,
+        default="undecided",
+        server_default="undecided",
+    )
+    suggested_category: Mapped[Optional[str]] = mapped_column(FacilityCategory)
+    facility_name: Mapped[Optional[str]] = mapped_column(String(80))
+    address_line: Mapped[Optional[str]] = mapped_column(String(100))
+    city: Mapped[Optional[str]] = mapped_column(String(50))
+    state: Mapped[Optional[str]] = mapped_column(String(2))
+    zip5: Mapped[Optional[str]] = mapped_column(String(5))
+    decided_by: Mapped[Optional[str]] = mapped_column(String(20))
+    decided_at: Mapped[Optional[datetime.datetime]] = mapped_column(TZDateTime())
+    note: Mapped[Optional[str]] = mapped_column(String(200))
+    first_seen_at: Mapped[datetime.datetime] = mapped_column(
+        TZDateTime(), nullable=False
+    )
 
 
 class Upc(Base):

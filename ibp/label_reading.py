@@ -1,7 +1,9 @@
 """Reading a listed EasyPost shipment into the values IBP stores.
 
 The recipient's name and street address are read here to tell the label's
-kind and destination, and never stored.
+kind and destination, and never stored. A label with no unit gets a facility
+key instead (``ibp.facilities``): its delivery address hashed, never the
+address itself.
 """
 
 import dataclasses
@@ -12,6 +14,7 @@ import re
 from collections import defaultdict
 from typing import Any, NamedTuple, Optional
 
+from .facilities import facility_key, suggest_category
 from .labels import RequestKey, parse_request_code
 from .unit_matching import UnitMatcher
 
@@ -238,10 +241,15 @@ def cents(amount: Any) -> Optional[int]:
         return None
 
 
+# ``Label`` fields that are not ``shipments`` columns.
+NOT_COLUMNS = ("events", "facility_suggestion")
+
+
 @dataclasses.dataclass
 class Label:  # pylint: disable=too-many-instance-attributes
     """A purchased label as stored: every ``shipments`` column but the sync
-    time, and its events."""
+    time and ``ever_scanned``, its events, and the keyword rules'
+    suggestion for its facility key's category (``facility_suggestion``)."""
 
     easypost_id: str
     tracking_code: str
@@ -254,12 +262,14 @@ class Label:  # pylint: disable=too-many-instance-attributes
     kind: str
     unit_jurisdiction: Optional[str]
     unit_name: Optional[str]
+    facility_key: Optional[str]
     request_jurisdiction: Optional[str]
     request_inmate_id: Optional[int]
     request_index: Optional[int]
     inmate_number: Optional[str]
     refund_status: Optional[str]
     tracker_status: Optional[str]
+    facility_suggestion: Optional[str]
     events: list[EventValues]
 
     def columns(self) -> dict[str, Any]:
@@ -267,7 +277,7 @@ class Label:  # pylint: disable=too-many-instance-attributes
         return {
             field.name: getattr(self, field.name)
             for field in dataclasses.fields(self)
-            if field.name != "events"
+            if field.name not in NOT_COLUMNS
         }
 
 
@@ -292,7 +302,7 @@ def recipient(shipment: dict[str, Any]) -> dict[str, Optional[str]]:
     address = mapping(shipment.get("to_address"), "to_address")
     return {
         field: as_text(address.get(field), field)
-        for field in ("name", "company", "street1", "street2", "zip")
+        for field in ("name", "company", "street1", "street2", "state", "zip")
     }
 
 
@@ -335,7 +345,7 @@ def destination(
     return unit, label_kind(tag, number, to_address, unit_recipient)
 
 
-def read_label(
+def read_label(  # pylint: disable=too-many-locals
     shipment: dict[str, Any], units: UnitMatcher, unit_recipient: str
 ) -> Optional[Label]:
     """Read a listed shipment, or None if it has no label (never purchased).
@@ -346,7 +356,11 @@ def read_label(
     ``individual``, one addressed to ``unit_recipient`` (the shipping
     settings' mailroom line) is ``bulk``, and anything else is ``other``.
     The name and street address are read here and never stored, nor is a
-    reference that is not a tag.
+    reference that is not a tag. A label with no unit gets its facility key
+    (``facilities.facility_key``, a hash of its ZIP and P.O. box or street)
+    and the keyword rules' suggestion of what kind of place that is; both
+    are recomputed on every read, so a label that later gets a unit loses
+    its key.
 
     Raises ``Malformed`` for a shipment not of EasyPost's shape: ids and the
     tracking code not of theirs (``SHIPMENT_ID``, ``TRACKER_ID``,
@@ -370,6 +384,8 @@ def read_label(
     number = inmate_number(to_address.get("name"))
 
     unit, kind = destination(tag, number, to_address, units, unit_recipient)
+    facility = facility_key(to_address) if unit is None else None
+    suggestion = suggest_category(to_address) if facility is not None else None
     request = tag.request if tag is not None else None
     return Label(
         easypost_id=shipment["id"],
@@ -386,11 +402,13 @@ def read_label(
         kind=kind,
         unit_jurisdiction=unit[0] if unit else None,
         unit_name=unit[1] if unit else None,
+        facility_key=facility,
         request_jurisdiction=request.jurisdiction if request else None,
         request_inmate_id=request.inmate_id if request else None,
         request_index=request.index if request else None,
         inmate_number=number,
         refund_status=as_text(shipment.get("refund_status"), "refund_status"),
         tracker_status=tracker_status(tracker.get("status")),
+        facility_suggestion=suggestion,
         events=parse_events(tracker),
     )

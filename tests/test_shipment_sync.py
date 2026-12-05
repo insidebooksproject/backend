@@ -77,7 +77,7 @@ def sync(fake: FakeEasyPost, sessions, now=NOW, since=None, sleeps=None):
 
 
 def snapshot(sessions) -> dict[str, list[tuple]]:
-    """Every row of the three tables."""
+    """Every row of the shipment tables and the facility registry."""
     with sessions() as session:
         return {
             table: [
@@ -86,7 +86,12 @@ def snapshot(sessions) -> dict[str, list[tuple]]:
                     sa.text(f"SELECT * FROM {table} ORDER BY 1, 2, 3, 4")  # nosec
                 )
             ]
-            for table in ("shipments", "tracking_events", "package_shipments")
+            for table in (
+                "shipments",
+                "tracking_events",
+                "package_shipments",
+                "facilities",
+            )
         }
 
 

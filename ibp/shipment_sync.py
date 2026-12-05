@@ -13,6 +13,14 @@ event not stored yet. Each stored label not listed in the run that is not
 finished (``is_finished``) then has its tracker fetched on its own. Last, the
 request links are rebuilt (``ibp.shipment_links``).
 
+A label with no unit is stored with its facility key (``ibp.facilities``, a
+hash of its delivery address), derived like its unit on every read: a label
+that later gets a unit has its key cleared, its ``facilities`` row kept. A
+key seen for the first time gets an ``undecided`` row with the keyword
+rules' suggestion, in the same transaction as the label. The sync never
+deletes or overwrites a ``facilities`` row, but fills the suggestion of an
+undecided row that has none.
+
 ``--since YYYY-MM-DD`` lists every window back to that date instead (the
 backfill, or a re-evaluation of every label's unit), then fetches by id the
 stored labels bought since then that the listing missed; if it fails
@@ -23,7 +31,8 @@ The key comes from ``--key-file``, the file named by ``EASYPOST_API_KEY_FILE``
 or ``EASYPOST_API_KEY``, never from the server config, and must be a
 production key (``EZAK...``). Running twice changes nothing the second time,
 and a failed run is caught up by the next. Logs one summary line per run,
-with counts only: no recipient names or addresses are logged or stored.
+with counts only: no recipient names or addresses are logged or stored, and
+no facility key or suggestion is logged.
 """
 
 import argparse
@@ -43,6 +52,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from . import models
+from .facilities import ensure_facility
 from .easypost_client import (  # pylint: disable=unused-import
     RETRIES,
     ApiError,
@@ -202,6 +212,7 @@ class Summary:  # pylint: disable=too-many-instance-attributes
     links: int = 0
     fetched_by_id: int = 0
     skipped: int = 0
+    facilities_new: int = 0
 
     def line(self) -> str:
         """The one-line summary (counts only)."""
@@ -211,7 +222,8 @@ class Summary:  # pylint: disable=too-many-instance-attributes
             f"{self.skipped} skipped, "
             f"{self.events_added} events added, "
             f"{self.polled} trackers polled ({self.poll_failures} failed), "
-            f"{self.links} links built"
+            f"{self.links} links built, "
+            f"{self.facilities_new} new facility keys"
         )
 
 
@@ -242,7 +254,9 @@ def store_label(
     (``KEPT_WHEN_MISSING``) doesn't clear one already stored, events are
     only ever added, and ``ever_scanned`` is set by a scanned status or
     event and never cleared. ``synced_at`` is set only when the sync changes the
-    row or adds an event, so an identical run writes nothing.
+    row or adds an event, so an identical run writes nothing. A label with
+    a facility key gets its ``facilities`` row (``ensure_facility``), which
+    an identical run doesn't write either.
     """
     shipment = session.scalar(
         sa.select(models.Shipment)
@@ -280,6 +294,10 @@ def store_label(
     summary.events_added += added
     if added or changed:
         shipment.synced_at = now
+    if label.facility_key is not None:
+        summary.facilities_new += ensure_facility(
+            session, label.facility_key, label.facility_suggestion, now
+        )
 
 
 def apply_tracker(

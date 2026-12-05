@@ -303,8 +303,9 @@ are in [`scripts/shipment-sync/`](scripts/shipment-sync/README.md).
   from the addressee line, refund status, current tracker status,
   `ever_scanned` (USPS was seen handling it: set by any status or event not
   `unknown`, `pre_transit`, `error` or `cancelled`, and never cleared, so a
-  later status or a refund request doesn't undo a scan) and when a sync last
-  changed it. No recipient name or street address is stored.
+  later status or a refund request doesn't undo a scan), for a label with no
+  unit its `facility_key` (below), and when a sync last changed it. No
+  recipient name or street address is stored.
 - `tracking_events`: every event as EasyPost lists it (time in UTC, the
   carrier's local time, status, detail, message, city, state, ZIP), returns,
   refusals and repeated deliveries included. A re-sync adds only events not
@@ -313,6 +314,8 @@ are in [`scripts/shipment-sync/`](scripts/shipment-sync/README.md).
 - `package_shipments`: links a request to each label it could have shipped
   under, with a `basis`. Derived and rebuilt from scratch after every sync, or
   alone with `--rebuild-links`.
+- `facilities`: one row per facility key, saying what kind of place it is
+  (below).
 
 A label's unit comes from its tag, else from its address
 (`ibp/unit_places.py`, `UnitMatcher` in `ibp/unit_matching.py`). Two kinds
@@ -395,6 +398,172 @@ requested) that USPS never scanned, since it was never mailed:
 
 `GET /requests/{code}/shipments` lists a request's linked labels with their
 tracking code, purchase time, kind, basis, tracker status and events.
+
+### Facility keys
+
+A label with no unit (a county jail, an ICE center, another state's prison,
+a home) gets a facility key from its delivery address (`ibp/facilities.py`):
+the first 16 hex digits of a sha256 of its 5-digit ZIP and either its P.O.
+box number (on either street line; a box wins over a street) or its house
+number and street words, spelled one way with any trailing `Apt 4` or `#2`
+dropped (`1604 S. First St.` and `1604 South First Street` are one key);
+failing both, its street lines as text. Directionals and the type suffix
+are kept: `100 N Main St` and `100 S Main St` can be a jail and a home, so
+they are two keys, and so are `264 FM 3478` and `264 FM 3478 RD` (asked
+about twice rather than ever merging two places). A label without a
+valid ZIP has no key. The name and company lines never take part: they
+sometimes hold a person's name. The key is recomputed whenever the sync
+reads the label, like its unit, so a label that later gets a unit loses its
+key. Labels stored before keys existed get theirs from a `--since` re-sync
+([Re-evaluating every label's
+unit](scripts/shipment-sync/README.md#re-evaluating-every-labels-unit)).
+
+The key is a hash, not a secret: anyone holding the database can hash a
+guessed address and look it up. There is no salt on purpose (the database
+holds far more sensitive data, and a lost salt would change every key and
+lose every decision). If a change to `ibp/unit_places.py` would change any
+key, `KEY_VERSION` must be bumped and the keys rebuilt; a test pins the keys
+of fixed addresses to catch it.
+
+Each key has one `facilities` row. The sync adds it the first time it sees
+the key, as `undecided`, with a `suggested_category` from keyword rules on
+the name and company lines (and on a street line that is neither a street
+nor a P.O. box), and never writes it again once decided. A decision sets
+its `category` once, with who decided and when, through `python -m
+ibp.facility_registry` (`undecided`, `decide`, `change`, `show`, `list`;
+one JSON document on stdout). The categories, and the digest line each
+rolls up to:
+
+| category | what it is | line |
+|---|---|---|
+| `tdcj` | a Texas state prison or state jail the unit matcher missed | TDCJ |
+| `federal` | a federal prison the unit matcher missed | Federal |
+| `county_jail` | a county or city jail, sheriff, county detention or correctional center (any state) | County jails |
+| `ice` | an ICE processing or detention center (contractor-run included) | ICE |
+| `state_prison` | another state's prison | Everywhere else |
+| `other_institution` | a state hospital, juvenile facility, halfway house, library, organisation | Everywhere else |
+| `private` | a home, or anything not an institution | Everywhere else |
+| `undecided` | not decided yet | not sorted |
+
+A `tdcj` or `federal` decision means the unit matcher missed a unit, to be
+looked into. Privacy: `undecided` shows the address of a key's newest label
+as EasyPost has it then (read by id, GET only, never the name line), so it
+can be decided; that address is stored only when the decision is an
+institution, as the facility's plain address with the name the decision
+gives it. A `private` row keeps only its key, category and decision: no
+name, no address and no note (`--note` is for an institution only), so a
+home is asked about once and never shown again.
+The table's checks enforce it.
+
+### Shipping digest
+
+`python -m ibp.shipping_digest --month YYYY-MM` (`ibp/shipping_digest.py`)
+prints one month's packages, weight and postage, split by where they went,
+as one JSON document with every figure of the monthly e-mail already
+computed and formatted. On ibp-server it is run on demand by
+[`scripts/shipping-digest/`](scripts/shipping-digest/README.md)
+(`ibp-shipping-digest report`), by the `/ibp-shipping-digest` skill. It
+only reads: its SQLite connections are `query_only`, and all its reads are
+one transaction, so a sync committing meanwhile is seen entirely or not at
+all. The month must be `YYYY-MM` from 2020 to 2100 and already started in
+`[server] timezone` (else exit 64); a database failure exits 1 with one
+line on stderr. The definitions (dates local):
+
+- A label belongs to the month of its purchase date.
+- Mailed: USPS was seen handling it (`ever_scanned`, or a scanned status or
+  event) and its postage was not refunded. Left out, under `not_counted`: a
+  label refunded (or with a refund asked for) and never scanned
+  (`refunded_unscanned`), one scanned but refunded all the same
+  (`refunded_scanned`: its postage came back), and one never scanned with
+  no refund (`unscanned`); `unscanned_recent` is the part of the latter
+  bought under 7 days before the run, which may still be scanned. The month
+  is `complete` once it has ended and that is 0.
+- Each label's weight is rounded to tenths of an ounce, then added up;
+  postage is in cents. A label with no weight or postage adds 0 and is
+  counted in `data_quality`. Every sum is an exact integer
+  (`weight_tenths_oz`, `postage_cents`), so the lines add up to the total
+  exactly. The strings are rounded half up from those integers at the end,
+  with thousands separators: pounds (tenths / 160) and averages per package
+  to 1 decimal, dollars and postage per pound to 2. A string whose divisor
+  would be 0 (an average of no packages) is null.
+- A mailed label's line: TDCJ if its unit is a Texas one, Federal if a
+  federal one; else its facility key's category ([Facility
+  keys](#facility-keys)). A key not decided yet (or with no row) is
+  `uncategorized.undecided`, a label with no key `uncategorized.unkeyed`
+  (stored before keys existed and not re-synced, or with no valid ZIP).
+  TDCJ labels, a `tdcj` key's included, split by kind: `individual`,
+  `boxes` (bulk) and `unsorted` (other).
+- `people_packages`: the distinct requests linked (`unit_session`) to the
+  month's mailed TDCJ boxes; a request linked to two boxes of its session
+  counts once. `postage_per_person_package` is the postage of the
+  `linked_boxes` (the boxes with at least one such link) over it: a box
+  with none (a `tdcj` facility key's, which has no unit to link by, or one
+  no request was linked to) is left out of that figure, not of the boxes'
+  totals.
+- A shipping session is a date with at least one mailed label.
+- Returns: labels, bought whenever, whose earliest `return_to_sender` event
+  falls in the month, whether or not a delivery came before it (a facility
+  that took a package and then refused it). They stay in their own month's
+  mailed figures. Each is named by its unit's display name (else the
+  unit's name) or its institution's name; a private, undecided or unkeyed
+  one is counted as `unnamed`. Institutions are grouped by name, city and
+  state, so two keys of one jail are one entry, and a name two of them
+  share is followed by its town (`Lincoln County Jail (Sampleville, TX)`).
+- `previous_month` and `year_to_date` (January 1 to the month's last day)
+  are the mailed figures, worked out the same way; `change` is this month
+  minus the previous one, signed (`"+12"`, `"-3.4"`; `"0.00"` when equal).
+- `data_starts` and `data_ends` are the dates of the oldest and newest
+  stored labels.
+
+Every amount has the same keys:
+
+```json
+{"packages": 19, "weight_tenths_oz": 11142, "postage_cents": 22677,
+ "weight_lb": "69.6", "postage": "226.77", "avg_lb": "3.7",
+ "avg_postage": "11.94", "postage_per_lb": "3.26"}
+```
+
+The document, with each amount shown as `{...}` (invented figures):
+
+```json
+{
+  "schema": 1, "month": "2026-11", "timezone": "America/Chicago",
+  "generated_at": "2026-12-04T18:00:00Z", "month_ended": true, "complete": true,
+  "data_starts": "2025-11-01", "data_ends": "2026-12-03",
+  "mailed": {...,
+             "shipping_sessions": {"count": 3, "avg_packages": "6.3", "avg_lb": "23.2"}},
+  "lines": {
+    "tdcj": {..., "individual": {...},
+             "boxes": {..., "people_packages": 12, "linked_boxes": 2,
+                       "postage_per_person_package": "7.95"},
+             "unsorted": {...}},
+    "federal": {...}, "county_jail": {...}, "ice": {...},
+    "everywhere_else": {..., "by_category": {"state_prison": 1, "other_institution": 0, "private": 1}},
+    "uncategorized": {..., "undecided": {..., "keys": 1}, "unkeyed": {...}}
+  },
+  "returns": {..., "by_facility": [{"name": "Example County Jail", "line": "county_jail", "returns": 1}],
+              "unnamed": 0},
+  "previous_month": {"month": "2026-10", "mailed": {...},
+                     "change": {"packages": "+16", "weight_lb": "+65.4", "postage": "+204.67"}},
+  "year_to_date": {"from": "2026-01-01", "through": "2026-11-30", "mailed": {...},
+                   "shipping_sessions": {"count": 7, "avg_packages": "3.3", "avg_lb": "10.8"}},
+  "not_counted": {"refunded_unscanned": {"labels": 1, "postage_cents": 610},
+                  "refunded_scanned": {"labels": 0, "postage_cents": 0},
+                  "unscanned": {"labels": 0, "postage_cents": 0}, "unscanned_recent": 0},
+  "data_quality": {"labels_without_weight": 1, "labels_without_postage": 0}
+}
+```
+
+`by_category` counts packages; `by_facility` lists every named facility,
+most returns first, then by name. What always holds (and is tested): the
+six lines add up to `mailed`, TDCJ's parts to TDCJ, `undecided` and
+`unkeyed` to `uncategorized`, and `by_category` to `everywhere_else`; the
+mailed and the two `not_counted` labels are every label bought in the
+month; `by_facility` plus `unnamed` is `returns.packages`; the year to date
+is at least the month (the same in January); a session count is at most
+its packages, and 0 only with none. The document holds no facility key,
+address line or recipient: names appear only for units and decided
+institutions.
 
 ### Postmark to delivery
 

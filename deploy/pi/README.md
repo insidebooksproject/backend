@@ -33,6 +33,7 @@ HTTPS.
 | `~/backups/ibp-pinned/` | the backup each upgrade took just before switching (`before-<tag>-<time>.db.zst`, named in `/srv/ibp/.backup-before-<tag>`), for its rollback; outside `ibp-backup`'s rotation, so never pruned: delete old ones by hand |
 | `~/.local/bin/ibp-label-refund` + timer | unused-label refunds, see [`scripts/label-refund/`](../../scripts/label-refund/README.md) |
 | `~/.local/bin/ibp-shipment-sync` + timer | shipment tracking, see [`scripts/shipment-sync/`](../../scripts/shipment-sync/README.md) |
+| `~/.local/bin/ibp-shipping-digest` (no timer) | the monthly shipping digest and the facility registry, run on demand under the sync's run lock, see [`scripts/shipping-digest/`](../../scripts/shipping-digest/README.md) |
 | `/usr/local/bin/ibp-error-digest` + timer (root) | weekly redacted error digest in `/srv/ibp-logs/digest/`, see [`scripts/error-digest/`](../../scripts/error-digest/README.md) |
 
 Logs: `docker compose logs -f` (rotated by Docker: 3 × 10 MB per container).

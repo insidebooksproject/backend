@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Run the IBP shipping digest and facility registry on ibp-server.
+
+Runs ``python -m ibp.shipping_digest`` (``report``) or ``python -m
+ibp.facility_registry`` (``undecided``, ``decide``, ``change``, ``show``,
+``list``) with ``docker compose run --rm`` in the stack at /srv/ibp, so it
+uses the deployed backend image and database. Stdout is the module's one
+JSON document; compose, the database bootstrap and errors go to stderr.
+
+Every argument is parsed and checked here against the same fixed patterns
+and category lists as ``ibp/facilities.py`` (copied below; a test keeps
+them equal), and the module's command line is rebuilt from the checked
+values: raw arguments are never passed through. A bad one exits 64 before
+anything runs.
+
+The EasyPost key (the shipment sync's key file) stays on the host and is
+mounted read-only into the one-off container only when the command reads
+addresses from EasyPost (GET only): ``undecided`` without ``--no-address``,
+and ``decide`` or ``change`` to an institution.
+
+The one-off container runs with Docker's logging driver ``none`` (a compose
+override written for the run and removed after it), so its stdout, which
+for ``undecided`` holds labels' address lines, reaches the caller only and
+is never written to Docker's json-file log (``x-logging`` in compose.yaml).
+
+Each run holds the shipment sync's own run lock, so it never starts while a
+sync, an upgrade or a rollback (which swap the database under that lock)
+is running; it exits 75 instead.
+
+No timer and no Healthchecks: the ``/ibp-shipping-digest`` skill runs it on
+demand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+CONFIG = Path.home() / ".config" / "ibp-shipment-sync"
+KEY_FILE_NAME = "easypost-api-key"
+COMPOSE = os.environ.get("IBP_COMPOSE_FILE", "/srv/ibp/compose.yaml")
+KEY_IN_CONTAINER = "/run/secrets/easypost-api-key"
+# The shipment sync's lock (scripts/shipment-sync/ibp-shipment-sync), which
+# the upgrade and rollback blocks also hold while they swap the database.
+LOCK_FILE = Path.home() / ".local" / "state" / "ibp-shipment-sync" / "run.lock"
+NO_KEY = 2
+USAGE = 64
+# Exit status when the lock is held.
+BUSY = 75
+# The label on the one-off container, so a run in progress can be found
+# (docker ps --filter label=ibp.job=shipping-digest).
+CONTAINER_LABEL = "ibp.job=shipping-digest"
+
+# Copied from ibp/models.py and ibp/facilities.py (and the month from
+# ibp/shipping_digest.py); tests/test_shipping_digest_wrapper.py checks they
+# are equal.
+FACILITY_CATEGORIES = (
+    "undecided",
+    "tdcj",
+    "federal",
+    "county_jail",
+    "ice",
+    "state_prison",
+    "other_institution",
+    "private",
+)
+UNDECIDED = "undecided"
+PRIVATE = "private"
+INSTITUTIONS = frozenset(FACILITY_CATEGORIES) - {UNDECIDED, PRIVATE}
+DECISIONS = FACILITY_CATEGORIES[1:]
+KEY_PATTERN = re.compile(r"[0-9a-f]{16}")
+NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,&()/-]{0,79}")
+BY_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,19}")
+NOTE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,&()/:;-]{0,199}")
+MONTH_PATTERN = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
+FIRST_YEAR = 2020
+LAST_YEAR = 2100
+# ibp/clock.py's default (the stack sets no other [server] timezone).
+TIMEZONE = "America/Chicago"
+# From ibp/facility_registry.py.
+LIMIT_MAX = 500
+
+# The compose override each run is given: no container log (see the module
+# docstring). The attached output still reaches the caller.
+NO_LOG = """services:
+  ibp-backend:
+    logging:
+      driver: none
+"""
+
+DIGEST = "ibp.shipping_digest"
+REGISTRY = "ibp.facility_registry"
+
+
+class Parser(argparse.ArgumentParser):
+    """An argument parser that exits 64 on bad arguments."""
+
+    def error(self, message: str):
+        self.print_usage(sys.stderr)
+        self.exit(USAGE, f"{self.prog}: error: {message}\n")
+
+
+def matching(pattern: re.Pattern, what: str):
+    """An argparse type: the value, if it fullmatches ``pattern``."""
+
+    def check(value: str) -> str:
+        if not pattern.fullmatch(value):
+            raise argparse.ArgumentTypeError(f"not {what}")
+        return value
+
+    return check
+
+
+def local_today() -> datetime.date:
+    """Today in ``TIMEZONE`` (in UTC if the host has no zone data)."""
+    try:
+        zone: datetime.tzinfo = ZoneInfo(TIMEZONE)
+    except ZoneInfoNotFoundError:
+        zone = datetime.timezone.utc
+    return datetime.datetime.now(zone).date()
+
+
+def month(value: str) -> str:
+    """An argparse type: a month the digest accepts (``YYYY-MM``, from
+    ``FIRST_YEAR`` to ``LAST_YEAR``, already started), checked here so a
+    month it would refuse never starts a container (and its database
+    bootstrap)."""
+    if not MONTH_PATTERN.fullmatch(value):
+        raise argparse.ArgumentTypeError("not a month as YYYY-MM")
+    year, number = (int(part) for part in value.split("-"))
+    if not FIRST_YEAR <= year <= LAST_YEAR:
+        raise argparse.ArgumentTypeError(f"not a year from {FIRST_YEAR} to {LAST_YEAR}")
+    if datetime.date(year, number, 1) > local_today():
+        raise argparse.ArgumentTypeError(f"{value} has not started yet")
+    return value
+
+
+def limit(value: str) -> int:
+    """An argparse type: a whole number from 1 to ``LIMIT_MAX``."""
+    if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= LIMIT_MAX:
+        raise argparse.ArgumentTypeError(f"not a number from 1 to {LIMIT_MAX}")
+    return int(value)
+
+
+def add_decision(parser: argparse.ArgumentParser, categories) -> None:
+    """The arguments ``decide`` and ``change`` share."""
+    parser.add_argument("key", type=matching(KEY_PATTERN, "a facility key"))
+    parser.add_argument("category", choices=tuple(categories), metavar="CATEGORY")
+    parser.add_argument(
+        "--by", required=True, type=matching(BY_PATTERN, "a decider's name")
+    )
+    parser.add_argument(
+        "--name", type=matching(NAME_PATTERN, "a facility name of plain characters")
+    )
+    parser.add_argument("--note", type=matching(NOTE_PATTERN, "a plain note"))
+
+
+def build_parser() -> Parser:
+    """The command line's parser."""
+    parser = Parser(
+        prog="ibp-shipping-digest",
+        description="Print a month's shipping digest, or list, decide and "
+        "correct facility keys, in a one-off backend container.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    report = commands.add_parser("report", help="one month's digest")
+    report.add_argument("--month", required=True, type=month)
+    listing = commands.add_parser("undecided", help="undecided keys to decide")
+    listing.add_argument("--limit", type=limit)
+    listing.add_argument("--no-address", action="store_true")
+    add_decision(commands.add_parser("decide", help="decide a key"), DECISIONS)
+    add_decision(
+        commands.add_parser("change", help="correct a decided key"),
+        FACILITY_CATEGORIES,
+    )
+    one = commands.add_parser("show", help="one key's row")
+    one.add_argument("key", type=matching(KEY_PATTERN, "a facility key"))
+    decided = commands.add_parser("list", help="every decided key")
+    decided.add_argument("--category", choices=DECISIONS)
+    return parser
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Parse and check the command line (exit 64 if it is bad)."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command in ("decide", "change"):
+        if args.category in INSTITUTIONS and args.name is None:
+            parser.error(f"--name is required for {args.category}")
+        if args.category not in INSTITUTIONS and args.name is not None:
+            parser.error(f"--name is only for an institution, not {args.category}")
+        if args.category not in INSTITUTIONS and args.note is not None:
+            parser.error(f"--note is only for an institution, not {args.category}")
+    return args
+
+
+def needs_key(args: argparse.Namespace) -> bool:
+    """Whether the command reads addresses from EasyPost."""
+    if args.command == "undecided":
+        return not args.no_address
+    return args.command in ("decide", "change") and args.category in INSTITUTIONS
+
+
+def module_argv(args: argparse.Namespace) -> list[str]:
+    """The module to run and its arguments, rebuilt from the checked values."""
+    if args.command == "report":
+        return [DIGEST, "--month", args.month]
+    argv = [REGISTRY, args.command]
+    if args.command == "undecided":
+        if args.limit is not None:
+            argv += ["--limit", str(args.limit)]
+        if args.no_address:
+            argv.append("--no-address")
+    elif args.command in ("decide", "change"):
+        argv += [args.key, args.category, "--by", args.by]
+        if args.name is not None:
+            argv += ["--name", args.name]
+        if args.note is not None:
+            argv += ["--note", args.note]
+    elif args.command == "show":
+        argv.append(args.key)
+    elif args.category is not None:
+        argv += ["--category", args.category]
+    return argv
+
+
+def build_command(
+    key_file: Path, argv: list[str], key: bool, no_log: Path | None = None
+) -> list[str]:
+    """The docker compose command running ``python -m <argv>``; the key file
+    is mounted (and named to the module) only if ``key``, never passed; the
+    override file ``no_log`` (``NO_LOG``), if given, follows the stack's."""
+    mount: list[str] = []
+    key_args: list[str] = []
+    if key:
+        mount = ["-v", f"{key_file}:{KEY_IN_CONTAINER}:ro"]
+        key_args = ["--key-file", KEY_IN_CONTAINER]
+    override = ["-f", str(no_log)] if no_log is not None else []
+    return [
+        "docker",
+        "compose",
+        "-f",
+        COMPOSE,
+        *override,
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--label",
+        CONTAINER_LABEL,
+        *mount,
+        "ibp-backend",
+        "python",
+        "-m",
+        *argv,
+        *key_args,
+    ]
+
+
+def has_key(key_file: Path) -> bool:
+    """Whether the key file exists and isn't empty."""
+    try:
+        return bool(key_file.read_text(encoding="utf-8").strip())
+    except FileNotFoundError:
+        return False
+
+
+def take_lock(path: Path):
+    """Open ``path`` and lock it exclusively without waiting; return the
+    open file (the lock lasts until it is closed or the process ends), or
+    None if another run holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = open(path, "a+", encoding="utf-8")  # pylint: disable=consider-using-with
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Check the arguments, take the lock, run the module; return its exit
+    status (64 bad arguments, 75 lock held, 2 no key needed)."""
+    try:
+        args = parse_args(argv)
+    except SystemExit as stop:
+        return stop.code if isinstance(stop.code, int) else USAGE
+    lock = take_lock(LOCK_FILE)
+    if lock is None:
+        print(
+            "the shipment sync's run lock is held (a sync, an upgrade or a "
+            "rollback is running); try again in a few minutes",
+            file=sys.stderr,
+        )
+        return BUSY
+    try:
+        key_file = CONFIG / KEY_FILE_NAME
+        key = needs_key(args)
+        if key and not has_key(key_file):
+            print(
+                f"no EasyPost key: create {key_file} (mode 0600, production key "
+                "EZAK...)",
+                file=sys.stderr,
+            )
+            return NO_KEY
+        with tempfile.TemporaryDirectory(prefix="ibp-shipping-digest-") as tmp:
+            no_log = Path(tmp) / "no-log.yaml"
+            no_log.write_text(NO_LOG, encoding="utf-8")
+            command = build_command(key_file, module_argv(args), key, no_log)
+            return subprocess.run(command, check=False).returncode
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

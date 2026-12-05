@@ -106,6 +106,17 @@ def never_mailed(shipment: models.Shipment) -> bool:
     return shipment.refund_status in REFUND_REQUESTED and not is_scanned(shipment)
 
 
+def postage_kept(shipment: models.Shipment) -> bool:
+    """Whether the label was mailed and its postage spent: USPS handled it
+    (``is_scanned``) and no refund came back. A label refunded after a scan
+    did travel (it isn't ``never_mailed``), but its postage was returned, so
+    the shipping digest leaves it out like any other refunded label.
+
+    The shipment's events must be loaded.
+    """
+    return is_scanned(shipment) and shipment.refund_status != "refunded"
+
+
 def local_date(
     moment: datetime.datetime, timezone: ZoneInfo = clock.TIMEZONE
 ) -> datetime.date:
