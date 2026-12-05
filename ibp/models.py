@@ -481,6 +481,20 @@ class Book(Base):
 
 SHIPMENT_KINDS = ("individual", "bulk", "other")
 LINK_BASES = ("reference", "inmate_number", "unit_session")
+# What kind of place a facility key is (``ibp.facilities``): ``undecided``
+# until a decision, then one of the rest. Only ``undecided`` and ``private``
+# are named in the table's checks, so a category can be added without a
+# table rebuild.
+FACILITY_CATEGORIES = (
+    "undecided",
+    "tdcj",
+    "federal",
+    "county_jail",
+    "ice",
+    "state_prison",
+    "other_institution",
+    "private",
+)
 
 
 class Shipment(Base):
