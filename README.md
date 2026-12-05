@@ -267,8 +267,9 @@ are in [`scripts/shipment-sync/`](scripts/shipment-sync/README.md).
   from the addressee line, refund status, current tracker status,
   `ever_scanned` (USPS was seen handling it: set by any status or event not
   `unknown`, `pre_transit`, `error` or `cancelled`, and never cleared, so a
-  later status or a refund request doesn't undo a scan) and when a sync last
-  changed it. No recipient name or street address is stored.
+  later status or a refund request doesn't undo a scan), for a label with no
+  unit its `facility_key` (below), and when a sync last changed it. No
+  recipient name or street address is stored.
 - `tracking_events`: every event as EasyPost lists it (time in UTC, the
   carrier's local time, status, detail, message, city, state, ZIP), returns,
   refusals and repeated deliveries included. A re-sync adds only events not
@@ -277,6 +278,8 @@ are in [`scripts/shipment-sync/`](scripts/shipment-sync/README.md).
 - `package_shipments`: links a request to each label it could have shipped
   under, with a `basis`. Derived and rebuilt from scratch after every sync, or
   alone with `--rebuild-links`.
+- `facilities`: one row per facility key, saying what kind of place it is
+  (below).
 
 A label's unit comes from its tag, else from its address
 (`ibp/unit_places.py`, `UnitMatcher` in `ibp/unit_matching.py`). Two kinds
@@ -359,6 +362,59 @@ requested) that USPS never scanned, since it was never mailed:
 
 `GET /requests/{code}/shipments` lists a request's linked labels with their
 tracking code, purchase time, kind, basis, tracker status and events.
+
+### Facility keys
+
+A label with no unit (a county jail, an ICE center, another state's prison,
+a home) gets a facility key from its delivery address (`ibp/facilities.py`):
+the first 16 hex digits of a sha256 of its 5-digit ZIP and either its P.O.
+box number (on either street line; a box wins over a street) or its house
+number and street words, spelled one way with the directionals, the type
+suffix and any trailing `Apt 4` or `#2` dropped (`264 FM 3478` and
+`264 FM 3478 RD` are one key, as are `1604 S. First St.` and `1604 South
+First Street`); failing both, its street lines as text. A label without a
+valid ZIP has no key. The name and company lines never take part: they
+sometimes hold a person's name. The key is recomputed whenever the sync
+reads the label, like its unit, so a label that later gets a unit loses its
+key. Labels stored before keys existed get theirs from a `--since` re-sync
+([Re-evaluating every label's
+unit](scripts/shipment-sync/README.md#re-evaluating-every-labels-unit)).
+
+The key is a hash, not a secret: anyone holding the database can hash a
+guessed address and look it up. There is no salt on purpose (the database
+holds far more sensitive data, and a lost salt would change every key and
+lose every decision). If a change to `ibp/unit_places.py` would change any
+key, `KEY_VERSION` must be bumped and the keys rebuilt; a test pins the keys
+of fixed addresses to catch it.
+
+Each key has one `facilities` row. The sync adds it the first time it sees
+the key, as `undecided`, with a `suggested_category` from keyword rules on
+the name and company lines (and on a street line that is neither a street
+nor a P.O. box), and never writes it again once decided. A decision sets
+its `category` once, with who decided and when, through `python -m
+ibp.facility_registry` (`undecided`, `decide`, `change`, `show`, `list`;
+one JSON document on stdout). The categories, and the digest line each
+rolls up to:
+
+| category | what it is | line |
+|---|---|---|
+| `tdcj` | a Texas state prison or state jail the unit matcher missed | TDCJ |
+| `federal` | a federal prison the unit matcher missed | Federal |
+| `county_jail` | a county or city jail, sheriff, county detention or correctional center (any state) | County jails |
+| `ice` | an ICE processing or detention center (contractor-run included) | ICE |
+| `state_prison` | another state's prison | Everywhere else |
+| `other_institution` | a state hospital, juvenile facility, halfway house, library, organisation | Everywhere else |
+| `private` | a home, or anything not an institution | Everywhere else |
+| `undecided` | not decided yet | not sorted |
+
+A `tdcj` or `federal` decision means the unit matcher missed a unit, to be
+looked into. Privacy: `undecided` shows the address of a key's newest label
+as EasyPost has it then (read by id, GET only, never the name line), so it
+can be decided; that address is stored only when the decision is an
+institution, as the facility's plain address with the name the decision
+gives it. A `private` row keeps only its key, category and decision: no
+name and no address, so a home is asked about once and never shown again.
+The table's checks enforce it.
 
 ### Postmark to delivery
 

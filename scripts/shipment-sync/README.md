@@ -17,8 +17,12 @@ only: it never buys, refunds or changes anything at EasyPost.
   that is older, so even a longer outage leaves no gap.
 
 Each run logs one line of counts, e.g.
-`shipment sync: 412 labels seen, 11 new, 37 updated, 0 fetched by id, 0 skipped, 160 events added, 388 trackers polled (0 failed), 1420 links built`.
-No names or addresses are logged or stored. A listed label not of
+`shipment sync: 412 labels seen, 11 new, 37 updated, 0 fetched by id, 0 skipped, 160 events added, 388 trackers polled (0 failed), 1420 links built, 2 new facility keys`.
+No names or addresses are logged or stored. A label with no unit is stored
+with its facility key, a hash of its delivery address (see [Facility
+keys](../../README.md#facility-keys)); "new facility keys" counts the
+`facilities` rows the run added (and suggestions it filled in), never a key
+itself. A listed label not of
 EasyPost's shape (an id other than `shp_` and hex digits, a tracker id
 other than `trk_` and hex digits, a tracking code other than 8 to 40
 letters and digits, or a field of the wrong type) is not stored and is
@@ -93,10 +97,13 @@ That does not match any label to a unit again.
 
 ## Re-evaluating every label's unit
 
-A stored label's unit is matched when it is listed, so after a release that
-changes unit matching (`ibp/unit_places.py`, `ibp/unit_matching.py`,
-`ibp/label_reading.py`), or after fixing units' names or addresses, every
-label must be read again. `--since <date>` lists every label bought from
+A stored label's unit (and, with no unit, its facility key) is worked out
+when it is listed, so after a release that changes unit matching or the
+keys (`ibp/unit_places.py`, `ibp/unit_matching.py`, `ibp/label_reading.py`,
+`ibp/facilities.py`), or after fixing units' names or addresses, every
+label must be read again. The release that added facility keys needs this
+once after its upgrade: until then every label older than 35 days has no
+key, and the shipping digest counts it as not sorted. `--since <date>` lists every label bought from
 that date on, then fetches by id each stored label bought since then that
 the listing missed (the listing goes by when the EasyPost shipment was
 created, which can be before the label was bought; the summary counts them
