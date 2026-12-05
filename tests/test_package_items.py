@@ -462,12 +462,7 @@ def test_delete_request_with_its_books(client, seeded):
     other_items = client.get(f"/requests/{OTHER_PACKAGE}/items").json()
     assert [item["id"] for item in other_items] == [other["id"]]
     with seeded() as session:
-        assert (
-            session.scalar(
-                sqlalchemy.select(sqlalchemy.func.count(models.PackageItem.id))
-            )
-            == 1
-        )
+        assert session.query(models.PackageItem).count() == 1
 
 
 def test_delete_request_with_changed_books(client, seeded):
@@ -500,7 +495,7 @@ def test_delete_request_with_registered_book_refused(client, seeded):
 def test_delete_request_with_its_books_under_foreign_keys(client, seeded):
     """Books go before their request, so enforced foreign keys allow it."""
     # pylint: disable=import-outside-toplevel
-    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import NullPool
 
     from ibp.base import app
