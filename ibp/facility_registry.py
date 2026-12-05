@@ -382,26 +382,44 @@ def institution_address(
     return found
 
 
-def record(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-    row: models.Facility,
-    category: str,
+def decision(
     args: argparse.Namespace,
     found: Optional[FacilityAddress],
     now: datetime.datetime,
-) -> None:
-    """Write a decision into ``row``: an institution gets its name, address
+) -> dict[str, Any]:
+    """The columns a decision writes: an institution gets its name, address
     and note, anything else none; ``undecided`` clears the decision too."""
-    row.category = category
-    institution = category in INSTITUTIONS and found is not None
-    row.facility_name = args.name if institution else None
-    row.address_line = found.address_line if institution and found else None
-    row.city = found.city if institution and found else None
-    row.state = found.state if institution and found else None
-    row.zip5 = found.zip5 if institution and found else None
-    decided = category != UNDECIDED
-    row.decided_by = args.by if decided else None
-    row.decided_at = now if decided else None
-    row.note = args.note if institution else None
+    institution = args.category in INSTITUTIONS and found is not None
+    decided = args.category != UNDECIDED
+    return {
+        "category": args.category,
+        "facility_name": args.name if institution else None,
+        "address_line": found.address_line if institution and found else None,
+        "city": found.city if institution and found else None,
+        "state": found.state if institution and found else None,
+        "zip5": found.zip5 if institution and found else None,
+        "decided_by": args.by if decided else None,
+        "decided_at": now if decided else None,
+        "note": args.note if institution else None,
+    }
+
+
+def write_if(
+    session: Session, key: str, unchanged: list[Any], values: dict[str, Any]
+) -> models.Facility:
+    """Write ``values`` into the key's row only if it still matches
+    ``unchanged`` (in the same statement, so a decision another process
+    committed meanwhile is never overwritten); else refuse. Return the row
+    as written."""
+    written = session.execute(
+        sa.update(models.Facility)
+        .where(models.Facility.facility_key == key, *unchanged)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if written.rowcount != 1:  # type: ignore[attr-defined]
+        raise Refused("decided meanwhile; nothing written")
+    return get_row(session, key)
 
 
 def decide(
@@ -418,11 +436,12 @@ def decide(
     if args.category in INSTITUTIONS:
         found = institution_address(sessions, client, args.key)
     with sessions() as session, session.begin():
-        row = get_row(session, args.key)
-        if row.category != UNDECIDED:
-            raise Refused("decided meanwhile; nothing written")
-        record(row, args.category, args, found, now)
-        session.flush()
+        row = write_if(
+            session,
+            args.key,
+            [models.Facility.category == UNDECIDED],
+            decision(args, found, now),
+        )
         return {"decided": row_json(row, label_counts(session).get(args.key, 0))}
 
 
@@ -446,12 +465,21 @@ def change(
     found = None
     if args.category in INSTITUTIONS:
         found = institution_address(sessions, client, args.key)
+    facility = models.Facility
     with sessions() as session, session.begin():
-        row = get_row(session, args.key)
-        if (row.category, row.facility_name, row.decided_at) != before:
-            raise Refused("changed meanwhile; nothing written")
-        record(row, args.category, args, found, now)
-        session.flush()
+        try:
+            row = write_if(
+                session,
+                args.key,
+                [
+                    facility.category == before[0],
+                    facility.facility_name.is_not_distinct_from(before[1]),
+                    facility.decided_at == before[2],
+                ],
+                decision(args, found, now),
+            )
+        except Refused as error:
+            raise Refused("changed meanwhile; nothing written") from error
         return {
             "changed": True,
             "from": before[0],

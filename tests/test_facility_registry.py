@@ -4,6 +4,8 @@ and addresses; public institutions' names only as decisions)."""
 # pylint: disable=redefined-outer-name
 
 import json
+import sqlite3
+from contextlib import closing
 from typing import Any, Optional
 
 import pytest
@@ -494,6 +496,47 @@ def test_decision_made_meanwhile_is_refused(registry, capsys):
     )
     assert status == 3 and "decided meanwhile" in err
     assert rows(sessions)[JAIL_KEY][0] == "private"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["decide", HOME_KEY, "private", "--by", "claude"],
+        ["change", DECIDED_KEY, "private", "--by", "jstarr"],
+    ],
+)
+def test_a_decision_committed_just_before_the_write_stands(registry, capsys, argv):
+    """Another process (the module run directly, without the wrapper's lock)
+    committing a decision after this one's checks and just before its write
+    is refused, never overwritten."""
+    sessions, _ = registry
+    engine = sessions.kw["bind"]
+    fired: list[str] = []
+
+    def meanwhile(_connection, _cursor, statement, *_args):
+        if fired or not statement.lstrip().upper().startswith("UPDATE FACILITIES"):
+            return
+        fired.append(statement)
+        with closing(sqlite3.connect(engine.url.database)) as other:
+            other.execute(
+                "UPDATE facilities SET category = 'private', facility_name = NULL,"
+                " zip5 = NULL, decided_by = 'other',"
+                " decided_at = '2026-12-04 17:00:00.000000' WHERE facility_key = ?",
+                (argv[1],),
+            )
+            other.commit()
+
+    sa.event.listen(engine, "before_cursor_execute", meanwhile)
+    try:
+        status, out, err = run(registry, capsys, *argv, client=None)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", meanwhile)
+    assert fired
+    assert (status, out) == (3, None) and "meanwhile; nothing written" in err
+    with closing(sqlite3.connect(engine.url.database)) as other:
+        assert other.execute(
+            "SELECT decided_by FROM facilities WHERE facility_key = ?", (argv[1],)
+        ).fetchone() == ("other",)
 
 
 def decide_jail(registry, capsys) -> None:
