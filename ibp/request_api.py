@@ -11,7 +11,7 @@ deleted here.
 import datetime
 import io
 import logging
-import typing
+from typing import Annotated
 
 import sqlalchemy
 from fastapi import Depends, HTTPException, Query, Response, status
@@ -127,9 +127,7 @@ async def get_address_by_legacy_id(
 @app.delete("/requests/{code}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_request(
     code: str,
-    contents_revision: typing.Annotated[
-        typing.Optional[int], Query(ge=0, le=schemas.MAX_DB_INT)
-    ] = None,
+    contents_revision: Annotated[int | None, Query(ge=0, le=schemas.MAX_DB_INT)] = None,
     session: AsyncSession = Depends(get_session),
 ):
     """Delete a request. Its index is never reused.
