@@ -5,10 +5,12 @@
 import datetime
 
 import pytest
+import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ibp import api, models
 
+from .shipment_helpers import add_shipment
 from .test_upcs import with_check_digit
 
 # Fresh, so the inmate has no entry-age warning.
@@ -447,6 +449,185 @@ def test_delete_request_with_items(client, seeded):
     client.delete(f"{ITEMS_URL}/{item['id']}")
     assert client.delete(f"/requests/{PACKAGE}").status_code == 204
     assert client.get(f"/requests/{PACKAGE}").status_code == 404
+
+
+def test_delete_request_with_its_books(client, seeded):
+    """Given the contents_revision it showed, a request goes with its books."""
+    add(client)
+    add(client, title="Another book")
+    other = add(client, code=OTHER_PACKAGE)
+    revision = contents_revision(seeded)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 204
+    assert client.get(f"/requests/{PACKAGE}").status_code == 404
+    other_items = client.get(f"/requests/{OTHER_PACKAGE}/items").json()
+    assert [item["id"] for item in other_items] == [other["id"]]
+    with seeded() as session:
+        assert session.query(models.PackageItem).count() == 1
+
+
+def test_delete_request_with_changed_books(client, seeded):
+    """A book added after the caller looked stops the delete."""
+    add(client)
+    revision = contents_revision(seeded)
+    add(client, title="Added meanwhile")
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "The package's books changed since they were shown; "
+        "check them and try again."
+    }
+    assert len(client.get(ITEMS_URL).json()) == 2
+
+
+def test_delete_request_with_registered_book_refused(client, seeded):
+    """A registered book keeps the request, even with its revision."""
+    item = add(client)
+    register(client, item)
+    revision = contents_revision(seeded)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Request has books registered on the portal, so it can't be deleted."
+    }
+    assert client.get(f"/requests/{PACKAGE}").status_code == 200
+
+
+def test_delete_request_with_its_books_under_foreign_keys(client, seeded):
+    """Books go before their request, so enforced foreign keys allow it."""
+    # pylint: disable=import-outside-toplevel
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from ibp.base import app
+
+    add(client)
+    revision = contents_revision(seeded)
+    path = seeded.kw["bind"].url.database
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool)
+
+    @sqlalchemy.event.listens_for(engine.sync_engine, "connect")
+    def enforce_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    async def session_with_foreign_keys():
+        async with AsyncSession(engine) as session:
+            yield session
+
+    app.dependency_overrides[api.get_session] = session_with_foreign_keys
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 204
+    assert client.get(f"/requests/{PACKAGE}").status_code == 404
+
+
+@pytest.mark.parametrize("failure", ["matches nothing", "raises"])
+def test_delete_request_keeps_books_if_request_stays(client, seeded, failure):
+    """With a revision, the books' delete runs first; if the request's own
+    delete then doesn't happen, the books' is rolled back with it."""
+    add(client)
+    add(client, title="Another book")
+    revision = contents_revision(seeded)
+
+    def break_request_delete(_conn, _cursor, statement, parameters, _context, _many):
+        if not statement.startswith("DELETE FROM requests"):
+            return statement, parameters
+        if failure == "raises":
+            raise sqlalchemy.exc.OperationalError(statement, parameters, Exception())
+        return statement.replace(" RETURNING ", " AND 0 RETURNING "), parameters
+
+    sqlalchemy.event.listen(
+        sqlalchemy.engine.Engine,
+        "before_cursor_execute",
+        break_request_delete,
+        retval=True,
+    )
+    try:
+        url = f"/requests/{PACKAGE}?contents_revision={revision}"
+        if failure == "raises":
+            with pytest.raises(sqlalchemy.exc.OperationalError):
+                client.delete(url)
+        else:
+            assert client.delete(url).status_code == 409
+    finally:
+        sqlalchemy.event.remove(
+            sqlalchemy.engine.Engine, "before_cursor_execute", break_request_delete
+        )
+
+    assert client.get(f"/requests/{PACKAGE}").status_code == 200
+    assert [item["title"] for item in client.get(ITEMS_URL).json()] == [
+        "War and Peace",
+        "Another book",
+    ]
+    assert contents_revision(seeded) == revision
+
+
+@pytest.mark.parametrize("revision", ["-1", str(2**63), "x"])
+def test_delete_request_bad_revision(client, seeded, revision):
+    """An out-of-range revision is a 422 and deletes nothing."""
+    add(client)
+    response = client.delete(f"/requests/{PACKAGE}?contents_revision={revision}")
+    assert response.status_code == 422
+    assert len(client.get(ITEMS_URL).json()) == 1
+
+
+def test_delete_request_with_its_books_unknown(client, seeded):
+    """An unknown request is still a 404."""
+    assert (
+        client.delete("/requests/TEX-00012345-99?contents_revision=0").status_code
+        == 404
+    )
+
+
+def add_links(seeded, *codes: str) -> None:
+    """Link each request in ``codes`` to a label of its own."""
+    with seeded.begin() as session:
+        for code in codes:
+            _, inmate_id, index = code.split("-")
+            label = add_shipment(session, "2026-10-03T15:00")
+            session.flush()
+            session.add(
+                models.PackageShipment(
+                    inmate_jurisdiction="Texas",
+                    inmate_id=int(inmate_id),
+                    request_index=int(index),
+                    shipment_id=label.id,
+                    basis="reference",
+                )
+            )
+
+
+def linked_requests(seeded) -> list[int]:
+    """The request indexes of inmate 12345 with shipment links."""
+    with seeded() as session:
+        return sorted(
+            session.scalars(
+                sqlalchemy.select(models.PackageShipment.request_index).where(
+                    models.PackageShipment.inmate_id == 12345
+                )
+            )
+        )
+
+
+@pytest.mark.parametrize("with_books", [True, False])
+def test_delete_request_deletes_its_links(client, seeded, with_books):
+    """A deleted request's shipment links go with it, with its books or
+    without; another request's stay."""
+    if with_books:
+        add(client)
+    add_links(seeded, PACKAGE, OTHER_PACKAGE)
+    query = f"?contents_revision={contents_revision(seeded)}" if with_books else ""
+    assert client.delete(f"/requests/{PACKAGE}{query}").status_code == 204
+    assert linked_requests(seeded) == [2]
+
+
+@pytest.mark.parametrize("with_revision", [True, False])
+def test_refused_delete_keeps_links(client, seeded, with_revision):
+    """A refused delete leaves the request's links alone."""
+    add(client)
+    add_links(seeded, PACKAGE)
+    query = "?contents_revision=0" if with_revision else ""
+    assert client.delete(f"/requests/{PACKAGE}{query}").status_code == 409
+    assert linked_requests(seeded) == [0]
 
 
 # --- Registration queue ------------------------------------------------------

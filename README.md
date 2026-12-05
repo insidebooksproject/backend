@@ -200,8 +200,9 @@ Filled keeps the unit it recorded, and a Tossed one has none
 packed now, so its processed date becomes today in the server's zone, where
 the shipment links and the delivery latency start; no other edit changes
 the processed date. A Filled request with books can't become Tossed (409),
-under the same rules as deleting it: delete the books first, and one with
-any book ever registered on the portal can't be tossed at all.
+under the same rules as deleting it without its books (below): delete the
+books first, and one with any book ever registered on the portal can't be
+tossed at all.
 `contents_revision` doesn't change. A future postmark, or one after the
 processed date, is only a warning.
 
@@ -220,6 +221,26 @@ changed by an edit: a request tossed or filled by an edit gains or loses its
 sync, or `--rebuild-links`). Until then the request's shipments list may
 still show a label it no longer links to (the delivery latency counts only
 Filled requests, so such a link on a Tossed one is never counted).
+
+## Deleting a request
+
+`DELETE /requests/{code}` deletes a request (204). Its index is never reused,
+so a label already printed for it no longer names a request. One with books
+recorded is refused (409 "Request has books recorded; delete them first.")
+unless the call carries `?contents_revision=N`, the request's
+`contents_revision` when its books were shown: then the books are deleted
+with it, but only if the revision is still N (409 "The package's books
+changed since they were shown; check them and try again." otherwise), so no
+book the volunteer wasn't shown is deleted. One with any book ever
+registered on the portal can't be deleted at all (409 "Request has books
+registered on the portal, so it can't be deleted."), even after its books
+are: IBP can't undo a TDCJ registration, and its `registrations` rows stay.
+An unknown request is a 404, a revision that isn't an integer from 0 to
+2^63 - 1 a 422. The request's shipment links (`package_shipments`) are
+deleted with it, in the same transaction (their declared `ON DELETE
+CASCADE` needs SQLite's foreign keys, which are off), and a rebuild running
+meanwhile can't bring them back: it copies only links whose request still
+exists.
 
 ## Request addresses
 
