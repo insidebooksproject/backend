@@ -1044,7 +1044,7 @@ def test_restore_swaps_the_database_and_starts_the_timers_once_healthy(tmp_path)
         "docker compose stop ibp-backend",
         "mv data/data.db data/before-restore-UNIQUE/data.db",
         "mv data/data.db-wal data/before-restore-UNIQUE/data.db-wal",
-        "install -m 0644 /home/restore/data.db data/data.db",
+        "install -m 0644 /home/restore/data-UNIQUE.db data/data.db",
         "docker compose start",
         RESTORE_HEALTH,
         ENABLE_TIMERS,
@@ -1235,6 +1235,39 @@ def test_restore_holds_the_sync_lock_through_the_swap(tmp_path):
     assert (held / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
 
 
+def test_restore_installs_the_copy_it_checked(tmp_path):
+    """The reported case: another fetch (or a copy-back) replaces
+    ~/restore/data.db while the block waits for a job to drain. The block
+    installs the copy it checked, not the replacement."""
+    replace = (
+        "docker() {\n"
+        '  step docker "$@" || return 1\n'
+        '  if [ "$1" = ps ]; then printf \'%s\' "${CONTAINERS:-}"; fi\n'
+        '  if [ "$*" = "compose stop ibp-backend" ]; then\n'
+        '    printf \'another backup\\n\' > "$HOME/restore/data.db"\n'
+        "  fi\n"
+        "}\n"
+    )
+    root = restore_sandbox(tmp_path, "run")
+    result = run_block(root, replace + restore_block(), env=TIMERS_ACTIVE)
+    assert result.status == 0, result.output
+    data = root / "srv" / "ibp" / "data"
+    assert (data / "data.db").read_text() == "restored database\n"
+
+
+def test_restore_holds_the_sync_lock_until_the_timers_are_back(tmp_path):
+    """The reported case: a second restore taking the lock as the first
+    enables the timers could disable them, then have the first start them
+    during its swap and delete the record it relies on. The lock is held
+    until the timers and their record are dealt with."""
+    for probe in (ENABLE_TIMERS, START_TIMERS, RM_TIMERS):
+        name = probe.replace(" ", "_")
+        result = run_restore(restore_sandbox(tmp_path, name), env={"PROBE": probe})
+        assert result.status == 0, result.output
+        tries = (tmp_path / name / "probe").read_text().split()
+        assert tries == ["refused"], probe
+
+
 @pytest.mark.parametrize("tables", ["0", "4", ""])
 def test_restore_needs_the_core_tables(tmp_path, tables):
     """A backup without IBP's core tables (an empty database passes
@@ -1344,6 +1377,32 @@ def test_copy_back_reunites_the_live_database_with_its_wal_first(tmp_path):
     assert again.status == 0, again.output
     assert (data / "data.db").read_text() == "live copy\n"
     assert (live / "data.db-wal").read_text() == "live wal\n"
+
+
+def test_copy_back_refuses_while_the_lock_is_held(tmp_path):
+    """The reported case: a copy-back moving the live database's side files
+    while a restore moves them too. Holding the sync's run lock, a restore
+    (or anything else) stops it before it moves or copies anything."""
+    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
+    root = restore_sandbox(tmp_path, "run")
+    wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
+    assert run_restore(root, wal).status != 0
+    lock = root / "home" / LOCK
+    locker = subprocess.Popen(  # pylint: disable=consider-using-with
+        ["flock", str(lock), "sleep", "5"]
+    )
+    try:
+        subprocess.run(["sleep", "0.2"], check=True)
+        result = run_block(root, copy_back_block())
+    finally:
+        locker.kill()
+        locker.wait()
+    assert result.status != 0
+    assert "holds the sync's run lock; nothing was changed" in result.output
+    assert result.steps[-1] == "flock -n 9"
+    data = root / "srv" / "ibp" / "data"
+    assert (data / "data.db-wal").read_text() == "live wal\n"
+    assert (root / "home" / "restore" / "data.db").read_text() == "restored database\n"
 
 
 def test_copy_back_needs_the_restore_marker(tmp_path):
