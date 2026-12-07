@@ -322,6 +322,14 @@ def rollback_block() -> str:
     return block
 
 
+def quick_rollback_block() -> str:
+    """The rollback without a database migration, in deploy/pi/README.md."""
+    (block,) = [
+        b for b in code_blocks("deploy/pi/README.md") if "docker compose images" in b
+    ]
+    return block
+
+
 def upgrade_block() -> str:
     """The upgrade block of deploy/pi/README.md."""
     (block,) = [b for b in code_blocks("deploy/pi/README.md") if "saved=.env.pre-" in b]
@@ -1672,3 +1680,64 @@ def test_rollback_refuses_an_empty_kept_config(tmp_path):
     assert "compose.yaml.pre-X is empty; nothing was changed" in result.output
     assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
     assert (root / "srv" / "ibp" / "compose.yaml").read_text() == "new compose.yaml\n"
+
+
+def test_quick_rollback_puts_back_env_and_configs_and_starts_the_old_version(tmp_path):
+    """Without a migration: the kept configs and .env go back, then the old
+    version starts under the sync's run lock."""
+    root = config_sandbox(tmp_path, "run")
+    srv = root / "srv" / "ibp"
+    probe = run_block(root, quick_rollback_block(), env={"PROBE": "docker compose up"})
+    assert probe.status == 0, probe.output
+    assert (tmp_path / "run" / "probe").read_text() == "refused\n"
+    assert (srv / ".env").read_text() == "IBP_TAG=v0.9.0\n"
+    assert (srv / "compose.yaml").read_text() == "old compose.yaml\n"
+    assert (srv / "data" / "data.db").read_text() == "live database\n"
+    steps = probe.steps
+    assert steps.index("flock -n 9") < steps.index("cp -p .env.pre-X .env")
+    assert steps.index("cp -p .env.pre-X .env") < steps.index(
+        "docker compose up -d --wait"
+    )
+
+
+@pytest.mark.parametrize(
+    "record", ["data/.restore-in-progress", "data/.rollback-in-progress", None]
+)
+def test_quick_rollback_never_starts_the_backend_without_the_live_database(
+    tmp_path, record
+):
+    """The reported case: a restore stopped after moving data.db aside. The
+    quick rollback would start the backend on an empty data/, which creates
+    a fresh database: it stops with nothing changed instead."""
+    root = sandbox(tmp_path)
+    data = root / "srv" / "ibp" / "data"
+    (data / "data.db").unlink()
+    if record:
+        (data / "before-restore-1-1").mkdir()
+        (root / "srv" / "ibp" / record).write_text("data/before-restore-1-1\n")
+    result = run_block(root, quick_rollback_block())
+    assert result.status != 0
+    assert "NOT ROLLED BACK" in result.output and "nothing was changed" in result.output
+    assert not [s for s in result.steps if s.startswith(("cp", "docker"))]
+    assert (root / "srv" / "ibp" / ".env").read_text() == "IBP_TAG=v1.0.0\n"
+    assert not (data / "data.db").exists()
+
+
+def test_quick_rollback_waits_for_a_restore_holding_the_lock(tmp_path):
+    """A restore (or anything else) holding the lock stops it before it
+    changes a file or starts a container."""
+    root = sandbox(tmp_path)
+    (root / "home" / LOCK).parent.mkdir(parents=True)
+    locker = subprocess.Popen(  # pylint: disable=consider-using-with
+        ["flock", str(root / "home" / LOCK), "sleep", "5"]
+    )
+    try:
+        subprocess.run(["sleep", "0.2"], check=True)
+        result = run_block(root, quick_rollback_block())
+    finally:
+        locker.kill()
+        locker.wait()
+    assert result.status != 0
+    assert "holds the sync's run lock; nothing was changed" in result.output
+    assert result.steps[-1] == "flock -n 9"
+    assert (root / "srv" / "ibp" / ".env").read_text() == "IBP_TAG=v1.0.0\n"

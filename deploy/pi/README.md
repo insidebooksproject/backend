@@ -430,15 +430,47 @@ instead: `ibp-shipping-digest` came with v1.0.24, so rolling back to
 v1.0.23 or earlier means `rm ~/.local/bin/ibp-shipping-digest` (its
 modules aren't in those images).
 
-Without a database migration, roll back by putting back the `.env` the
-upgrade saved, and the `compose.yaml` and `nginx.conf` it kept if it
-replaced them (`cp -p compose.yaml.pre-<new tag> compose.yaml`, and the
-same for `nginx.conf`), and starting the old version: `unset IBP_TAG; cp -p
-.env.pre-<new tag> .env && docker compose up -d --wait && curl -fs
-localhost/api/health`, then check that `docker compose images` lists the
-old tag. If the upgrade stopped before it put the shipment timer back,
+Without a database migration, roll back with the block below, as
+`jstarr`: it puts back the `.env` the upgrade saved, and the
+`compose.yaml` and `nginx.conf` it kept if it replaced them, starts the
+old version and lists the images, which must name the old tag. It holds
+the sync's run lock while it does, so it stops with nothing changed while
+a sync, a shipping digest, a restore, an upgrade or the other rollback
+runs, and it never starts the backend while a restore or rollback stopped
+part-way has moved the live database out of `data/` (the backend would
+create an empty one in its place): finish that first, as its message
+says. If the upgrade stopped before it put the shipment timer back,
 `.shipment-timer-before-<new tag>` says whether it was enabled and active
 before: put it back that way once the old version is healthy.
+
+    (
+      set -Eeuo pipefail
+      trap 'echo "ROLLBACK STOPPED: the step above failed; fix it and run this block again" >&2' ERR
+      cd /srv/ibp
+      # Compose takes an exported IBP_TAG over .env's: it must read .env's.
+      unset IBP_TAG
+      [ "$(id -u)" = "$(stat -c %u data)" ] || { echo "NOT ROLLED BACK: run this block as the owner of /srv/ibp/data (jstarr), not as root; nothing was changed"; exit 1; }
+      [ -s .env.pre-<new tag> ] || { echo "NOT ROLLED BACK: .env.pre-<new tag> is missing or empty; nothing was changed"; exit 1; }
+      # Held to the end, so no restore or rollback moves the database while
+      # this one starts the backend.
+      mkdir -p ~/.local/state/ibp-shipment-sync
+      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
+      flock -n 9 || { echo "NOT ROLLED BACK: a shipment sync, a shipping digest, a restore, an upgrade or another rollback holds the sync's run lock; nothing was changed; wait for it to finish and run this block again"; exit 1; }
+      for record in data/.restore-in-progress data/.rollback-in-progress; do
+        [ ! -e "$record" ] || { echo "NOT ROLLED BACK: $record is there, so a restore or rollback stopped part-way and data/ may not hold the live database; finish that first; nothing was changed"; exit 1; }
+      done
+      [ -s data/data.db ] || { echo "NOT ROLLED BACK: data/data.db is missing or empty; nothing was changed"; exit 1; }
+      for file in compose.yaml nginx.conf; do
+        [ ! -e "$file.pre-<new tag>" ] || [ -s "$file.pre-<new tag>" ] || { echo "NOT ROLLED BACK: $file.pre-<new tag> is empty; nothing was changed"; exit 1; }
+      done
+      for file in compose.yaml nginx.conf; do
+        if [ -e "$file.pre-<new tag>" ]; then cp -p "$file.pre-<new tag>" "$file"; fi
+      done
+      cp -p .env.pre-<new tag> .env
+      docker compose up -d --wait
+      curl -fsS -o /dev/null http://localhost/api/health
+      docker compose images      # the old tag
+    )
 
 If the new release ran a database migration, the old backend can't start
 on the migrated database: it restarts again and again, its log (`docker
