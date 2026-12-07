@@ -521,7 +521,12 @@ line on stderr. The definitions (dates local):
   with none (a `tdcj` facility key's, which has no unit to link by, or one
   no request was linked to) is left out of that figure, not of the boxes'
   totals.
-- A shipping session is a date with at least one mailed label.
+- A shipping session is a date with at least one mailed label. A large
+  session is one at which a TDCJ box was mailed (a unit session's bulk
+  shipping, a `tdcj` key's box included); every other session is a smaller
+  one. `shipping_sessions` gives all of them, then `large` and `smaller`,
+  each with its `count`, its `packages` and the packages, pounds and
+  postage per session.
 - Returns: labels, bought whenever, whose earliest `return_to_sender` event
   falls in the month, whether or not a delivery came before it (a facility
   that took a package and then refused it). They stay in their own month's
@@ -548,11 +553,14 @@ The document, with each amount shown as `{...}` (invented figures):
 
 ```json
 {
-  "schema": 1, "month": "2026-11", "timezone": "America/Chicago",
+  "schema": 2, "month": "2026-11", "timezone": "America/Chicago",
   "generated_at": "2026-12-04T18:00:00Z", "month_ended": true, "complete": true,
   "data_starts": "2025-11-01", "data_ends": "2026-12-03",
   "mailed": {...,
-             "shipping_sessions": {"count": 3, "avg_packages": "6.3", "avg_lb": "23.2"}},
+             "shipping_sessions": {"count": 3, "packages": 19, "avg_packages": "6.3",
+                                   "avg_lb": "23.2", "avg_postage": "75.59",
+                                   "large": {"count": 1, "packages": 15, ...},
+                                   "smaller": {"count": 2, "packages": 4, ...}}},
   "lines": {
     "tdcj": {..., "individual": {...},
              "boxes": {..., "people_packages": 12, "linked_boxes": 2,
@@ -567,7 +575,7 @@ The document, with each amount shown as `{...}` (invented figures):
   "previous_month": {"month": "2026-10", "mailed": {...},
                      "change": {"packages": "+16", "weight_lb": "+65.4", "postage": "+204.67"}},
   "year_to_date": {"from": "2026-01-01", "through": "2026-11-30", "mailed": {...},
-                   "shipping_sessions": {"count": 7, "avg_packages": "3.3", "avg_lb": "10.8"}},
+                   "shipping_sessions": {"count": 7, "packages": 23, ...}},
   "not_counted": {"refunded_unscanned": {"labels": 1, "postage_cents": 610},
                   "refunded_scanned": {"labels": 0, "postage_cents": 0},
                   "unscanned": {"labels": 0, "postage_cents": 0}, "unscanned_recent": 0},
@@ -582,7 +590,9 @@ six lines add up to `mailed`, TDCJ's parts to TDCJ, `undecided` and
 mailed and the two `not_counted` labels are every label bought in the
 month; `by_facility` plus `unnamed` is `returns.packages`; the year to date
 is at least the month (the same in January); a session count is at most
-its packages, and 0 only with none. The document holds no facility key,
+its packages, and 0 only with none; the large and smaller sessions add up
+to all of them, in count and packages; and the month has at least as many
+TDCJ boxes as large sessions, and no more than their packages. The document holds no facility key,
 address line or recipient: names appear only for units and decided
 institutions.
 

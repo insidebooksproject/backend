@@ -41,7 +41,9 @@ The definitions (dates are local, ``clock.TIMEZONE``):
   that count: a box with none (a ``tdcj`` facility key's box, which has no
   unit to link by, or a box no request was linked to) carries nobody
   counted, so its postage would only inflate the figure.
-- A shipping session is a local date with at least one mailed label.
+- A shipping session is a local date with at least one mailed label. A
+  large one is a session at which a TDCJ box was mailed (a unit session's
+  bulk shipping); the others are smaller ones.
 - Returns in the month: labels, whenever bought, whose earliest
   ``return_to_sender`` event falls in the month, whether or not a delivery
   came first (a facility that took a package and then refused it). They
@@ -88,7 +90,7 @@ OK = 0
 FAILED = 1
 USAGE = 64
 
-SCHEMA = 1
+SCHEMA = 2
 MONTH_PATTERN = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
 FIRST_YEAR = 2020
 LAST_YEAR = 2100
@@ -329,36 +331,65 @@ def return_place(shipment: models.Shipment, stored: Stored) -> Optional[Place]:
 # --- the figures ---------------------------------------------------------------
 
 
+def per_session(totals: Totals, count: int) -> dict[str, Any]:
+    """``count`` sessions of ``totals``: how many, their packages, and the
+    packages, pounds and postage each."""
+    return {
+        "count": count,
+        "packages": totals.packages,
+        "avg_packages": rounded(totals.packages, count, 1),
+        "avg_lb": rounded(totals.weight_tenths_oz, TENTHS_PER_POUND * count, 1),
+        "avg_postage": rounded(totals.postage_cents, 100 * count, 2),
+    }
+
+
 @dataclasses.dataclass
 class Tally:
-    """Mailed labels: their totals and the dates they were bought."""
+    """Mailed labels: their totals, by the date they were bought, and the
+    dates a TDCJ box was bought (the large sessions)."""
 
     totals: Totals = dataclasses.field(default_factory=Totals)
-    dates: set[datetime.date] = dataclasses.field(default_factory=set)
+    days: dict[datetime.date, Totals] = dataclasses.field(default_factory=dict)
+    box_days: set[datetime.date] = dataclasses.field(default_factory=set)
 
-    def add(self, shipment: models.Shipment) -> None:
-        """Count one mailed label."""
+    def add(self, shipment: models.Shipment, box: bool) -> None:
+        """Count one mailed label (``box``: a TDCJ box)."""
         self.totals.add(shipment.weight_oz, shipment.cost_cents)
-        self.dates.add(local_date(shipment.purchased_at))
+        day = local_date(shipment.purchased_at)
+        self.days.setdefault(day, Totals()).add(shipment.weight_oz, shipment.cost_cents)
+        if box:
+            self.box_days.add(day)
 
     def sessions(self) -> dict[str, Any]:
-        """The shipping sessions: how many, and packages and pounds each."""
-        count = len(self.dates)
+        """The shipping sessions, all of them, the large ones and the
+        smaller ones: how many, and packages, pounds and postage each."""
+        large = Totals()
+        smaller = Totals()
+        for day, totals in self.days.items():
+            if day in self.box_days:
+                large += totals
+            else:
+                smaller += totals
         return {
-            "count": count,
-            "avg_packages": rounded(self.totals.packages, count, 1),
-            "avg_lb": rounded(
-                self.totals.weight_tenths_oz, TENTHS_PER_POUND * count, 1
-            ),
+            **per_session(self.totals, len(self.days)),
+            "large": per_session(large, len(self.box_days)),
+            "smaller": per_session(smaller, len(self.days) - len(self.box_days)),
         }
 
 
-def mailed_tally(labels: Iterable[models.Shipment]) -> Tally:
+def is_box(shipment: models.Shipment, facilities: dict[str, models.Facility]) -> bool:
+    """Whether a mailed label is a TDCJ box (``destination``'s part)."""
+    return destination(shipment, facilities) == ("tdcj", "boxes")
+
+
+def mailed_tally(
+    labels: Iterable[models.Shipment], facilities: dict[str, models.Facility]
+) -> Tally:
     """The tally of the mailed ones of ``labels``."""
     tally = Tally()
     for shipment in labels:
         if postage_kept(shipment):
-            tally.add(shipment)
+            tally.add(shipment, is_box(shipment, facilities))
     return tally
 
 
@@ -416,10 +447,10 @@ def month_figures(
         if not postage_kept(shipment):
             count_unmailed(figures, shipment, now)
             continue
-        figures.mailed.add(shipment)
+        line, part = destination(shipment, facilities)
+        figures.mailed.add(shipment, (line, part) == ("tdcj", "boxes"))
         figures.quality["labels_without_weight"] += int(shipment.weight_oz is None)
         figures.quality["labels_without_postage"] += int(shipment.cost_cents is None)
-        line, part = destination(shipment, facilities)
         figures.parts.setdefault((line, part), Totals()).add(
             shipment.weight_oz, shipment.cost_cents
         )
@@ -547,8 +578,12 @@ def build_digest(
         within(stored.labels, month.first, month.last), stored.facilities, now
     )
     people = people_packages(session, figures.boxes)
-    before = mailed_tally(within(stored.labels, previous.first, previous.last))
-    year = mailed_tally(within(stored.labels, year_start, month.last))
+    before = mailed_tally(
+        within(stored.labels, previous.first, previous.last), stored.facilities
+    )
+    year = mailed_tally(
+        within(stored.labels, year_start, month.last), stored.facilities
+    )
     month_ended = clock.today(now) > month.last
     return {
         "schema": SCHEMA,
