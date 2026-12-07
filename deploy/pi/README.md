@@ -409,11 +409,11 @@ blocks hold, is described in [`scripts/shipment-sync/`](../../scripts/shipment-s
 
 ## Rolling back
 
-Run either path in `/srv/ibp`, in a shell without `IBP_TAG` exported
-(`unset IBP_TAG` first): compose takes an exported `IBP_TAG` over `.env`'s,
-and the upgrade accepts one naming the new tag, so in the shell that ran it
-compose would start the new version again on the rolled-back `.env` (the
-rollback block below unsets it itself). If the upgrade replaced
+Both paths below run in `/srv/ibp` and unset `IBP_TAG` first: compose
+takes an exported `IBP_TAG` over `.env`'s, and the upgrade accepts one
+naming the new tag, so in the shell that ran it compose would start the
+new version again on the rolled-back `.env`. Any other compose command
+you run by hand there needs `unset IBP_TAG` too. If the upgrade replaced
 `compose.yaml` or `nginx.conf`, the copy it kept (`compose.yaml.pre-<new
 tag>`, `nginx.conf.pre-<new tag>`) goes back with `.env`: the old images
 may not start with the new release's files. A rollback to v1.0.19 or
