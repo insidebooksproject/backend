@@ -309,6 +309,11 @@ QUERY_SECRET = re.compile(
     r"|auth|authorization|session|cookie|credentials?)s?=)[^&#\s'\"]+",
     re.I,
 )
+# httpx's last line on an HTTPStatusError: the same for every request but
+# for its status code, after a URL whose length varies with the search. The
+# digest fingerprints a message cut to a length, so the link would leave a
+# different fragment in each group.
+HTTPX_HELP = re.compile(r"\n?For more information check: \S+")
 
 
 def redact(message: str) -> str:
@@ -329,8 +334,9 @@ def describe_error(error: BaseException) -> str:
 
     httpx's timeouts (``ReadTimeout``, ``ConnectTimeout``) have no text at
     all, so the class name is often the only reason the log can give.
+    httpx's link to an explanation of the status code is left out.
     """
-    text = redact(str(error))
+    text = HTTPX_HELP.sub("", redact(str(error))).strip()
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
