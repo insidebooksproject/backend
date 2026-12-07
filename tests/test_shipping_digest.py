@@ -52,6 +52,13 @@ FACILITY_ROWS = {
     UNDECIDED_KEY: "undecided",
 }
 JAIL_NAME = "Example County Jail"
+NO_SESSIONS = {
+    "count": 0,
+    "packages": 0,
+    "avg_packages": None,
+    "avg_lb": None,
+    "avg_postage": None,
+}
 
 
 @pytest.fixture
@@ -387,11 +394,14 @@ def test_amounts_are_rounded_half_up(api_db, reader):
     assert amount["avg_lb"] == "0.6"  # 0.625
     assert amount["avg_postage"] == "10.01"  # 10.005
     assert amount["postage_per_lb"] == "16.01"  # 16.008
-    assert amount["shipping_sessions"] == {
+    sessions = amount["shipping_sessions"]
+    assert {key: sessions[key] for key in ("count", "avg_packages", "avg_lb")} == {
         "count": 1,
         "avg_packages": "2.0",
         "avg_lb": "1.3",
     }
+    assert sessions["avg_postage"] == "20.01"  # 20.01
+    assert sessions["smaller"]["avg_lb"] == "1.3"
 
 
 def test_large_amounts_have_thousands_separators(api_db, reader):
@@ -435,7 +445,11 @@ def test_an_empty_month(api_db, reader):
     }
     assert found["mailed"] == {
         **empty,
-        "shipping_sessions": {"count": 0, "avg_packages": None, "avg_lb": None},
+        "shipping_sessions": {
+            **NO_SESSIONS,
+            "large": NO_SESSIONS,
+            "smaller": NO_SESSIONS,
+        },
     }
     assert found["lines"]["tdcj"]["boxes"] == {
         **empty,
@@ -523,7 +537,89 @@ def test_shipping_sessions(api_db, reader):
         session.commit()
     sessions = digest(reader)["mailed"]["shipping_sessions"]
     # 2026-11-04T03:00Z is still November 3 locally.
-    assert sessions == {"count": 4, "avg_packages": "1.3", "avg_lb": "1.6"}
+    assert sessions == {
+        "count": 4,
+        "packages": 5,
+        "avg_packages": "1.3",
+        "avg_lb": "1.6",
+        "avg_postage": "6.25",
+        "large": {
+            "count": 0,
+            "packages": 0,
+            "avg_packages": None,
+            "avg_lb": None,
+            "avg_postage": None,
+        },
+        "smaller": {
+            "count": 4,
+            "packages": 5,
+            "avg_packages": "1.3",
+            "avg_lb": "1.6",
+            "avg_postage": "6.25",
+        },
+    }
+
+
+def test_a_session_with_a_tdcj_box_is_large(api_db, reader):
+    """A session at which a TDCJ box was mailed is large, whatever else was
+    mailed that day; the others are smaller. A box to a ``tdcj`` facility
+    key counts; an unmailed box doesn't."""
+    with api_db() as session:
+        add_unit(session, "Example")
+        add_facility(session, TDCJ_KEY, "tdcj")
+        add_facility(session, JAIL_KEY, "county_jail")
+        # November 3: a box and two individual packages.
+        mailed(
+            session,
+            "2026-11-03T16:00",
+            "bulk",
+            weight_oz=320.0,
+            cost_cents=2000,
+            unit_jurisdiction="Texas",
+            unit_name="Example",
+        )
+        mailed(
+            session, "2026-11-03T17:00", unit_jurisdiction="Texas", unit_name="Example"
+        )
+        mailed(session, "2026-11-03T18:00", facility_key=JAIL_KEY)
+        # November 10: a box to a tdcj key.
+        mailed(
+            session,
+            "2026-11-10T18:00",
+            "bulk",
+            weight_oz=160.0,
+            cost_cents=1500,
+            facility_key=TDCJ_KEY,
+        )
+        # November 12: one package, and a box that was never scanned.
+        mailed(session, "2026-11-12T18:00", facility_key=JAIL_KEY)
+        add_shipment(
+            session,
+            "2026-11-12T19:00",
+            "bulk",
+            unit_jurisdiction="Texas",
+            unit_name="Example",
+        )
+        # November 20: two packages.
+        mailed(session, "2026-11-20T17:00", facility_key=JAIL_KEY)
+        mailed(session, "2026-11-20T18:00", facility_key=JAIL_KEY, weight_oz=48.0)
+        session.commit()
+    sessions = digest(reader)["mailed"]["shipping_sessions"]
+    assert sessions["count"] == 4
+    assert sessions["large"] == {
+        "count": 2,
+        "packages": 4,
+        "avg_packages": "2.0",
+        "avg_lb": "16.0",
+        "avg_postage": "22.50",
+    }
+    assert sessions["smaller"] == {
+        "count": 2,
+        "packages": 3,
+        "avg_packages": "1.5",
+        "avg_lb": "2.5",
+        "avg_postage": "7.50",
+    }
 
 
 # --- returns -----------------------------------------------------------------------
@@ -634,6 +730,16 @@ def test_returns_tell_apart_institutions_of_one_name(api_db, reader):
 # --- invariants on random data -----------------------------------------------------
 
 
+def check_sessions(sessions: dict[str, Any], packages: int) -> None:
+    """The large and smaller sessions add up to all of them."""
+    large, smaller = sessions["large"], sessions["smaller"]
+    assert large["count"] + smaller["count"] == sessions["count"]
+    assert large["packages"] + smaller["packages"] == packages == sessions["packages"]
+    for part in (large, smaller):
+        assert part["count"] <= part["packages"]
+        assert (part["count"] == 0) == (part["packages"] == 0)
+
+
 def check_invariants(found: dict[str, Any], month: Month) -> None:
     """Every invariant of the digest (README, Shipping digest)."""
     lines = found["lines"]
@@ -671,6 +777,9 @@ def check_invariants(found: dict[str, Any], month: Month) -> None:
         )
         assert count <= packages
         assert (count == 0) == (packages == 0)
+        check_sessions(block["shipping_sessions"], packages)
+    large = found["mailed"]["shipping_sessions"]["large"]
+    assert large["count"] <= lines["tdcj"]["boxes"]["packages"] <= large["packages"]
     assert (
         found["not_counted"]["unscanned_recent"]
         <= found["not_counted"]["unscanned"]["labels"]
@@ -823,7 +932,7 @@ def test_main_prints_one_json_document(api_db, reader, capsys):
         "not_counted",
         "data_quality",
     ]
-    assert (found["schema"], found["month"]) == (1, "2026-11")
+    assert (found["schema"], found["month"]) == (2, "2026-11")
     assert (found["timezone"], found["generated_at"]) == (
         "America/Chicago",
         "2026-12-04T18:00:00Z",

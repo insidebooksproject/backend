@@ -27,6 +27,7 @@ dependencies = [
     "anthropic>=2.6.0",
     "httpx>=0.28.1",
     "tzdata>=2026.6",
+    "reportlab>=4.2",
 ]
 
 [dependency-groups]

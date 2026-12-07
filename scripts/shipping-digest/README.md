@@ -6,20 +6,22 @@ digest](../../README.md#shipping-digest)), and the facility registry that
 sorts labels with no unit into those destinations (see [Facility
 keys](../../README.md#facility-keys)).
 
-`ibp-shipping-digest` runs `python -m ibp.shipping_digest` or `python -m
-ibp.facility_registry` in a one-off backend container (`docker compose run
+`ibp-shipping-digest` runs `python -m ibp.shipping_digest`, `python -m
+ibp.shipping_digest_pdf` or `python -m ibp.facility_registry` in a one-off
+backend container (`docker compose run
 --rm` in `/srv/ibp`), so it uses the deployed image and database. Python 3
 stdlib only. There is no timer and no Healthchecks check: the
 `/ibp-shipping-digest` skill (meta repo) runs it on demand, over SSH.
 
 ## Commands
 
-Stdout is always one JSON document (nothing on a failure); compose, the
-database bootstrap and errors write to stderr.
+Stdout is one JSON document (for `pdf`, one PDF; nothing on a failure);
+compose, the database bootstrap and errors write to stderr.
 
 | Command | Runs | Prints |
 |---|---|---|
 | `report --month YYYY-MM` | `ibp.shipping_digest` (reads only) | the month's digest |
+| `pdf` | `ibp.shipping_digest_pdf` (reads only stdin) | the PDF of the `report` document on stdin |
 | `undecided [--limit N] [--no-address]` | `ibp.facility_registry` | the undecided keys with labels, most mailed postage first (`--limit` 1 to 500, default 100), each with its newest label's address as EasyPost has it now, unless `--no-address` |
 | `decide KEY CATEGORY --by BY [--name NAME] [--note NOTE]` | `ibp.facility_registry` | `{"decided": row}` |
 | `change KEY CATEGORY --by BY [--name NAME] [--note NOTE]` | `ibp.facility_registry` | `{"changed": ..., "facility": row}` |
@@ -38,6 +40,15 @@ required for an institution and refused for `private` or `undecided`;
 `--by` is a lowercase name; `--note` is plain text up to 200, for an
 institution only (free text about a home could hold its address). The module's
 command line is rebuilt from the checked values, never passed through.
+`pdf` takes no argument: its stdin must be a JSON object of at most 1 MiB
+(else exit 65 before anything runs), and is handed to the module on the
+container's stdin, so the PDF shows the figures of the very document the
+caller checked:
+
+```sh
+ibp-shipping-digest report --month 2026-11 > 2026-11.json
+ibp-shipping-digest pdf < 2026-11.json > 2026-11.pdf
+```
 
 ## Privacy
 
@@ -62,6 +73,9 @@ never written to Docker's json-file container log.
 - 3: refused: an unknown key, a key already decided (`decide`) or not
   decided (`change`), or a decision made meanwhile.
 - 64: a bad argument; nothing ran.
+- 65: `pdf`'s stdin is not a report's JSON document (not JSON, not an
+  object, over 1 MiB, or, from the module, another `schema` or a missing
+  figure); nothing was written.
 - 75: the shipment sync's run lock is held; try again in a few minutes.
 
 ## Lock

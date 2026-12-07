@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Run the IBP shipping digest and facility registry on ibp-server.
 
-Runs ``python -m ibp.shipping_digest`` (``report``) or ``python -m
-ibp.facility_registry`` (``undecided``, ``decide``, ``change``, ``show``,
-``list``) with ``docker compose run --rm`` in the stack at /srv/ibp, so it
-uses the deployed backend image and database. Stdout is the module's one
-JSON document; compose, the database bootstrap and errors go to stderr.
+Runs ``python -m ibp.shipping_digest`` (``report``), ``python -m
+ibp.shipping_digest_pdf`` (``pdf``) or ``python -m ibp.facility_registry``
+(``undecided``, ``decide``, ``change``, ``show``, ``list``) with ``docker
+compose run --rm`` in the stack at /srv/ibp, so it uses the deployed backend
+image and database. Stdout is the module's one JSON document (for ``pdf``,
+the PDF); compose, the database bootstrap and errors go to stderr.
+
+``pdf`` reads a ``report`` document on stdin (at most ``MAX_PDF_INPUT``
+bytes, a JSON object, checked here: else exit 65 before anything runs) and
+hands it to the module on the container's stdin, so the PDF shows the
+figures of the document the caller checked.
 
 Every argument is parsed and checked here against the same fixed patterns
 and category lists as ``ibp/facilities.py`` (copied below; a test keeps
@@ -36,6 +42,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fcntl
+import json
 import os
 import re
 import subprocess
@@ -53,6 +60,10 @@ KEY_IN_CONTAINER = "/run/secrets/easypost-api-key"
 LOCK_FILE = Path.home() / ".local" / "state" / "ibp-shipment-sync" / "run.lock"
 NO_KEY = 2
 USAGE = 64
+# Exit status when ``pdf``'s stdin is not a digest (ibp/shipping_digest_pdf.py).
+DATA_ERROR = 65
+# The largest digest ``pdf`` accepts (ibp/shipping_digest_pdf.py's MAX_INPUT).
+MAX_PDF_INPUT = 1 << 20
 # Exit status when the lock is held.
 BUSY = 75
 # The label on the one-off container, so a run in progress can be found
@@ -97,6 +108,7 @@ NO_LOG = """services:
 """
 
 DIGEST = "ibp.shipping_digest"
+PDF = "ibp.shipping_digest_pdf"
 REGISTRY = "ibp.facility_registry"
 
 
@@ -173,6 +185,7 @@ def build_parser() -> Parser:
     commands = parser.add_subparsers(dest="command", required=True)
     report = commands.add_parser("report", help="one month's digest")
     report.add_argument("--month", required=True, type=month)
+    commands.add_parser("pdf", help="a report's PDF (the report on stdin)")
     listing = commands.add_parser("undecided", help="undecided keys to decide")
     listing.add_argument("--limit", type=limit)
     listing.add_argument("--no-address", action="store_true")
@@ -213,6 +226,8 @@ def module_argv(args: argparse.Namespace) -> list[str]:
     """The module to run and its arguments, rebuilt from the checked values."""
     if args.command == "report":
         return [DIGEST, "--month", args.month]
+    if args.command == "pdf":
+        return [PDF]
     argv = [REGISTRY, args.command]
     if args.command == "undecided":
         if args.limit is not None:
@@ -287,13 +302,38 @@ def take_lock(path: Path):
     return handle
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Check the arguments, take the lock, run the module; return its exit
-    status (64 bad arguments, 75 lock held, 2 no key needed)."""
+def read_digest(stream) -> bytes | None:
+    """``pdf``'s stdin, if it is a JSON object of at most ``MAX_PDF_INPUT``
+    bytes; else None (after saying why on stderr)."""
+    data = stream.read(MAX_PDF_INPUT + 1)
+    if len(data) > MAX_PDF_INPUT:
+        print(f"pdf: stdin is over {MAX_PDF_INPUT} bytes", file=sys.stderr)
+        return None
+    try:
+        document = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        document = None
+    if not isinstance(document, dict):
+        print("pdf: stdin is not a report's JSON document", file=sys.stderr)
+        return None
+    return data
+
+
+def main(argv: list[str] | None = None, stdin=None) -> int:
+    """Check the arguments (and ``pdf``'s stdin), take the lock, run the
+    module; return its exit status (64 bad arguments, 65 not a digest on
+    ``pdf``'s stdin, 75 lock held, 2 no key needed). ``stdin`` (binary) is
+    for tests."""
     try:
         args = parse_args(argv)
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else USAGE
+    run_input: dict[str, bytes] = {}
+    if args.command == "pdf":
+        data = read_digest(stdin if stdin is not None else sys.stdin.buffer)
+        if data is None:
+            return DATA_ERROR
+        run_input["input"] = data
     lock = take_lock(LOCK_FILE)
     if lock is None:
         print(
@@ -316,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
             no_log = Path(tmp) / "no-log.yaml"
             no_log.write_text(NO_LOG, encoding="utf-8")
             command = build_command(key_file, module_argv(args), key, no_log)
-            return subprocess.run(command, check=False).returncode
+            return subprocess.run(command, check=False, **run_input).returncode
     finally:
         lock.close()
 
