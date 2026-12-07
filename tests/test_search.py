@@ -297,6 +297,70 @@ def test_name_search_unattributed_error_keeps_all_matches(client, aged, by_name)
     assert data["stale_inmates"] == []
 
 
+def test_name_search_does_not_ask_a_failed_provider_again(client, aged, by_name):
+    """Once FBOP fails, the other ordering asks only TDCJ; the error still shows
+    and FBOP's old rows are still kept as cache."""
+    by_name.errors = [_provider_error("Federal")]
+    data = _search(client, "maria garcia")
+    assert by_name.calls == [("maria", "garcia"), ("garcia", "maria")]
+    assert by_name.asked == [["Federal", "Texas"], ["Texas"]]
+    assert data["errors"] == ["Federal unavailable"]
+    assert _ids(data["stale_inmates"]) == [66666]
+
+
+def test_name_search_stops_once_every_provider_failed(client, aged, by_name):
+    """With both providers down, the other ordering asks nobody."""
+    by_name.errors = [_provider_error("Texas"), _provider_error("Federal")]
+    data = _search(client, "maria garcia")
+    assert by_name.calls == [("maria", "garcia")]
+    assert sorted(data["errors"]) == ["Federal unavailable", "Texas unavailable"]
+    assert data["stale_inmates"] == []
+
+
+def test_name_search_asks_a_capped_provider_again(client, aged, by_name):
+    """A capped provider answered, so every ordering still asks it."""
+    by_name.incomplete = ["Federal"]
+    _search(client, "maria garcia")
+    assert by_name.asked == [["Federal", "Texas"], ["Federal", "Texas"]]
+
+
+def test_name_search_asks_again_after_an_unattributed_error(client, seeded, by_name):
+    """An error that names no provider skips nobody."""
+    by_name.errors = ["something broke"]
+    _search(client, "maria garcia")
+    assert by_name.asked == [["Federal", "Texas"], ["Federal", "Texas"]]
+
+
+def test_name_search_logs_a_provider_outage_once(client, seeded, monkeypatch, caplog):
+    """FBOP timing out is asked, and logged at ERROR, once per search; TDCJ is
+    still asked for every ordering."""
+    asked = {"Texas": 0, "Federal": 0}
+
+    async def timeout(**_kwargs):
+        asked["Federal"] += 1
+        raise TimeoutError("curl command timed out after 5.0 seconds.")
+
+    async def nobody(**_kwargs):
+        asked["Texas"] += 1
+        return providers.Answer([])
+
+    monkeypatch.setattr(providers.base.tdcj, "query", nobody)
+    monkeypatch.setattr(providers.base.fbop, "query", timeout)
+    monkeypatch.setattr(providers, "query_by_name", providers.base.query_by_name)
+    # Alembic's fileConfig (run by the migration tests) disables loggers
+    # that exist by then; caplog would miss their records.
+    for logger in providers.base.LOGGERS.values():
+        monkeypatch.setattr(logger, "disabled", False)
+
+    with caplog.at_level("ERROR"):
+        data = _search(client, "maria garcia")
+
+    assert asked == {"Texas": 2, "Federal": 1}
+    assert data["errors"] == ["curl command timed out after 5.0 seconds."]
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert [r.name for r in errors] == [providers.base.fbop.LOGGER.name]
+
+
 def test_name_search_orders_same_name_by_freshness(client, seeded, by_name):
     """With FBOP down, its old same-name match shows but below the fresh one."""
     with seeded.begin() as session:
