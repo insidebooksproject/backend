@@ -83,13 +83,14 @@ never written to Docker's json-file container log.
 Each run holds the shipment sync's own run lock
 (`~/.local/state/ibp-shipment-sync/run.lock`) for its whole run, reads
 included: the upgrade and rollback blocks in
-[`deploy/pi/README.md`](../../deploy/pi/README.md) hold it while they swap
+[`deploy/pi/README.md`](../../deploy/pi/README.md) and the restore block in
+[`scripts/backup/`](../backup/README.md#restore) hold it while they swap
 `data.db`, and every one-off container runs the database bootstrap first.
-While a sync, an upgrade or a rollback holds it, the wrapper prints "the
-shipment sync's run lock is held" and exits 75 without running anything.
-Meanwhile a sync's timer run finds the lock held and skips that day (the
-next day's run catches up), and an upgrade or rollback block stops and asks
-to be run again. The one-off container is labelled
+While a sync, an upgrade, a rollback or a restore holds it, the wrapper
+prints "the shipment sync's run lock is held" and exits 75 without running
+anything. Meanwhile a sync's timer run finds the lock held and skips that
+day (the next day's run catches up), and an upgrade, rollback or restore
+block stops and asks to be run again. The one-off container is labelled
 `ibp.job=shipping-digest`.
 
 ## Requirements
