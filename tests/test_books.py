@@ -180,7 +180,7 @@ def test_fetch_candidates_logs_redirect_without_secrets(monkeypatch, caplog):
             f"google lookup of {HOBBIT} failed: HTTPStatusError: Redirect response"
         )
         assert "secret-key" not in message and "t0k" not in message
-        assert f"&key=<secret>'" in message and "?token=<secret>'" in message
+        assert "&key=<secret>'" in message and "?token=<secret>'" in message
     assert [m.replace("s1/a", "s2/b") for m in messages[:1]] == messages[1:]
 
 
