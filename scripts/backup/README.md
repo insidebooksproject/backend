@@ -93,9 +93,15 @@ anything, and holds it to the end, until the timers are back: a sync, a
 shipping digest, an upgrade, a rollback or another restore holding it
 stops the block with nothing changed. A sync the shipment timer starts at
 once, as it is put back, for a 07:30 run missed during the restore finds
-the lock still held and is skipped (status 75, not a failure): the next
-day's run catches up, or run `~/.local/bin/ibp-shipment-sync` once the
-block is done. Two timers start jobs that open the database: the shipment sync
+the lock still held and is skipped (status 75, not a failure to systemd,
+but it sends Healthchecks no ping, so the check goes late if nothing runs
+by its grace time): the next day's run catches up, or catch up once the
+block is done with `sudo systemctl start ibp-shipment-sync.service`. Start
+the service rather than run the wrapper in your shell: the service has
+the deployed environment, while your shell may have `IBP_TAG` exported
+(an upgrade accepts one naming its new tag), which compose would take over
+`.env`'s and so run, and migrate the restored database with, another
+release's image. Two timers start jobs that open the database: the shipment sync
 (daily 07:30, which also migrates it on start) and this backup (Mon & Fri
 13:00). The block disables and stops both (`disable --now`: both are
 `Persistent=true`, so a timer only stopped would start a missed run as soon
