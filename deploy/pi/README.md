@@ -158,13 +158,14 @@ left as it is, so it is safe to run again.
 The order keeps the running version whole until a backup exists, and no
 sync can start on either image until the new version is up:
 
-1. The new `.env` is edited as a copy, `.env.next-<new tag>`, and checked
+1. The block takes the sync's run lock and holds it to the end, the
+   editor included: a sync, a shipping digest, a restore, a rollback or
+   another upgrade holding it stops the block with nothing changed, and no
+   second upgrade can change the copy this one checks and swaps in.
+2. The new `.env` is edited as a copy, `.env.next-<new tag>`, and checked
    while nothing else has changed: its `IBP_TAG` must be the new tag (and
    an `IBP_TAG` exported in the shell, which compose would use instead,
-   must match it), the ids numbers.
-2. The block takes the sync's run lock and holds it to the end: a sync, a
-   shipping digest, a restore, a rollback or another upgrade holding it
-   stops the block with nothing changed. Then the shipment timer is
+   must match it), the ids numbers. Then the shipment timer is
    disabled and stopped (`disable --now`), so not even a reboot starts a
    sync until the end; whether it was enabled and running is kept, once.
    The block waits for a sync the lock doesn't cover (an older wrapper's).
@@ -208,6 +209,14 @@ and the timer's first recorded state.
         value=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$2[[:space:]]*=//p" "$1" | tail -n 1)
         clean "${value%%[[:space:]]#*}"
       }
+      # Hold the sync's run lock (the wrapper's) from the first look at .env
+      # to the end, so no sync can start until the block is done, and no
+      # restore, rollback or other upgrade changes .env, the copy being
+      # edited or the timer meanwhile: a second upgrade can't save another
+      # tag into the copy this one checked and then swaps in.
+      mkdir -p ~/.local/state/ibp-shipment-sync
+      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
+      flock -n 9 || { echo "NOT UPGRADED: a shipment sync, a shipping digest, a restore, a rollback or another upgrade holds the sync's run lock; wait for it to finish and run this block again; $left"; exit 1; }
       # Save the previous .env once: a re-run after .env was edited must
       # not replace the saved copy with the new tag.
       saved=.env.pre-<new tag>
@@ -263,13 +272,6 @@ and the timer's first recorded state.
         log_uid=$(owner_id IBP_UID)
         log_gid=$(owner_id IBP_GID)
       fi
-      # Hold the sync's run lock (the wrapper's) from before the timer is
-      # recorded or changed to the end, so no sync can start until the block
-      # is done, and no restore, rollback or other upgrade records or
-      # changes the timer meanwhile.
-      mkdir -p ~/.local/state/ibp-shipment-sync
-      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
-      flock -n 9 || { echo "NOT UPGRADED: a shipment sync, a shipping digest, a restore, a rollback or another upgrade holds the sync's run lock; wait for it to finish and run this block again; $left"; exit 1; }
       if [ "$live_tag" != "<new tag>" ] && [ ! -e "$timer_was" ]; then
         # No sync may start, not even after a reboot, until the new version
         # is up: one on either image could migrate the database before the

@@ -775,8 +775,8 @@ def test_upgrade_switches_only_after_a_backup(tmp_path, edited, shell, owner):
     install = f"install -d -o {owner} -m 0750 /srv/ibp/logs"
     steps = result.steps
     order = [
-        "nano .env.next-X",
         "flock -n 9",
+        "nano .env.next-X",
         DISABLE,
         "systemctl start ibp-backup.service",
         "mkdir -p /home/backups/ibp-pinned",
@@ -823,7 +823,11 @@ def test_upgrade_takes_the_lock_before_it_touches_the_timer(tmp_path):
     assert "nothing has changed" in result.output
     assert result.steps[-1] == "flock -n 9"
     assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
-    assert not (held / "srv" / "ibp" / ".shipment-timer-before-X").exists()
+    # Not even the copy of .env is opened: another upgrade holding the lock
+    # may have checked it and be about to swap it in.
+    assert not [s for s in result.steps if s.startswith(("nano", "cp"))]
+    for name in (".shipment-timer-before-X", ".env.next-X", ".env.pre-X"):
+        assert not (held / "srv" / "ibp" / name).exists(), name
     assert (held / UPGRADE_ENV).read_text() == "IBP_TAG=v1.0.0\n"
     for probe in ("systemctl show -p UnitFileState", DISABLE):
         name = probe.replace(" ", "_")
