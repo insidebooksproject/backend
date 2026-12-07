@@ -8,11 +8,21 @@ import json
 from typing import Any, Iterable
 
 import pytest
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.platypus import Flowable, KeepTogether, Paragraph, Table
 
 from ibp import shipping_digest_pdf
 from ibp.shipping_amounts import Totals
-from ibp.shipping_digest_pdf import NotADigest, check, render, story
+from ibp.shipping_digest_pdf import (
+    BODY_SIZE,
+    BOLD,
+    FONT,
+    PADDING,
+    NotADigest,
+    check,
+    render,
+    story,
+)
 
 from .test_shipping_digest import (
     JAIL_KEY,
@@ -56,7 +66,9 @@ def texts(flowables: Iterable[Any]) -> list[str]:
     and kept-together groups included."""
     found: list[str] = []
     for item in flowables:
-        if isinstance(item, Paragraph):
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, Paragraph):
             found.append(item.getPlainText())
         elif isinstance(item, KeepTogether):
             found += texts(item._content)  # pylint: disable=protected-access
@@ -106,7 +118,7 @@ def test_the_wording_is_bekis(november):
     average per package in the totals."""
     shown = text(november)
     assert "Mailings (boxes and individual packages)" in shown
-    assert "Large sessions (TDCJ boxes mailed)" in shown
+    assert "Large sessions" in shown
     assert "Smaller sessions" in shown
     assert "Average per package" not in shown
     assert "Texas state prisons (TDCJ): total" in shown
@@ -159,9 +171,9 @@ def test_unmarked_tdcj_labels_get_their_own_column(november):
     """TDCJ labels marked neither individual nor box are shown, so the
     parts add up to the total."""
     assert november["lines"]["tdcj"]["unsorted"]["packages"] > 0
-    assert "Not marked as either" in text(november)
+    assert "Not marked" in text(november)
     november["lines"]["tdcj"]["unsorted"]["packages"] = 0
-    assert "Not marked as either" not in text(november)
+    assert "Not marked" not in text(november)
 
 
 def test_per_person_postage_says_when_some_boxes_had_no_requests(november):
@@ -207,8 +219,48 @@ def test_the_year_starts_with_the_data(november):
     """A year so far that starts after January 1 says when."""
     november["data_starts"] = "2026-03-02"
     shown = text(november)
-    assert "Year so far (March 2 to November 30, 2026)" in shown
+    assert "Year so far: March 2 to November 30, 2026" in shown
     assert "The year so far starts on March 2, 2026" in shown
+
+
+def test_no_table_cell_wraps(november):
+    """Every table cell is one line: its column is at least as wide as the
+    cell's text at the table's size, the table fits the page, and the size
+    is BODY_SIZE unless that wouldn't fit."""
+    november["returns"]["by_facility"] = [
+        {
+            "name": "Example County Sheriffs Office Detention and Corrections Center",
+            "line": "county_jail",
+            "returns": 2,
+        }
+    ]
+    found = tables(story(november))
+    assert len(found) >= 7
+    for item in found:
+        size = item.fitted_size
+        cells = item._cellvalues  # pylint: disable=protected-access
+        widths = item._colWidths  # pylint: disable=protected-access
+        assert sum(widths) <= shipping_digest_pdf.WIDTH + 0.01
+        assert shipping_digest_pdf.MIN_TABLE_SIZE <= size <= BODY_SIZE
+        for number, row in enumerate(cells):
+            font = BOLD if number == 0 and item.repeatRows else FONT
+            assert all(isinstance(cell, str) and "\n" not in cell for cell in row)
+            for cell, width in zip(row, widths):
+                assert stringWidth(cell, font, size) + 2 * PADDING <= width + 0.01
+    assert found[0].fitted_size == BODY_SIZE
+
+
+def test_a_table_too_wide_for_the_page_is_set_smaller():
+    """Cells too wide at BODY_SIZE shrink the whole table, not wrap."""
+    rows = [["Example County Sheriffs Office Detention Center", "1,234.5 lb"]] * 2
+    head = ["", "Mailings each", "Weight each", "Postage each", "Per pound"]
+    rows = [row + ["$1,234.56"] * 3 for row in rows]
+    size, widths = shipping_digest_pdf.fit(head, rows)
+    assert shipping_digest_pdf.MIN_TABLE_SIZE <= size < BODY_SIZE
+    assert sum(widths) <= shipping_digest_pdf.WIDTH
+    assert sum(shipping_digest_pdf.natural_widths(head, rows, size + 0.5)) > (
+        shipping_digest_pdf.WIDTH
+    )
 
 
 def test_the_pdf_holds_no_key_or_address(november):

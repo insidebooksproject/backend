@@ -33,6 +33,7 @@ from reportlab.lib.enums import TA_LEFT  # type: ignore[import]
 from reportlab.lib.pagesizes import LETTER  # type: ignore[import]
 from reportlab.lib.styles import ParagraphStyle  # type: ignore[import]
 from reportlab.lib.units import inch  # type: ignore[import]
+from reportlab.pdfbase.pdfmetrics import stringWidth  # type: ignore[import]
 from reportlab.platypus import (  # type: ignore[import]
     Flowable,
     KeepTogether,
@@ -58,7 +59,13 @@ TOP_RETURNS = 5
 ORGANISATION = "Inside Books Project"
 FONT = "Helvetica"
 BOLD = "Helvetica-Bold"
-BODY_SIZE = 11
+# Large print: its readers asked for it.
+BODY_SIZE = 14
+# A table whose widest cells don't fit the page on one line at BODY_SIZE is
+# set smaller, down to this; its cells never wrap.
+MIN_TABLE_SIZE = 9
+TABLE_SIZE_STEP = 0.5
+PADDING = 6
 INK = colors.HexColor("#1f2933")
 MUTED = colors.HexColor("#5f6b7a")
 ACCENT = colors.HexColor("#2f4b6e")
@@ -77,61 +84,57 @@ class NotADigest(ValueError):
 
 STYLES = {
     "org": ParagraphStyle(
-        "org", fontName=BOLD, fontSize=10, leading=13, textColor=MUTED
+        "org", fontName=BOLD, fontSize=11, leading=14, textColor=MUTED
     ),
     "title": ParagraphStyle(
-        "title", fontName=BOLD, fontSize=22, leading=27, textColor=INK
+        "title", fontName=BOLD, fontSize=26, leading=32, textColor=INK
     ),
     "subtitle": ParagraphStyle(
-        "subtitle", fontName=FONT, fontSize=BODY_SIZE, leading=15, textColor=MUTED
+        "subtitle", fontName=FONT, fontSize=BODY_SIZE - 1, leading=17, textColor=MUTED
     ),
     "heading": ParagraphStyle(
         "heading",
         fontName=BOLD,
-        fontSize=14,
-        leading=18,
+        fontSize=BODY_SIZE + 3,
+        leading=BODY_SIZE + 8,
         textColor=ACCENT,
-        spaceBefore=16,
-        spaceAfter=2,
+        spaceBefore=18,
+        spaceAfter=4,
     ),
     "explain": ParagraphStyle(
         "explain",
         fontName=FONT,
         fontSize=BODY_SIZE - 1,
-        leading=13,
+        leading=BODY_SIZE + 3,
         textColor=MUTED,
-        spaceAfter=5,
-    ),
-    "cell": ParagraphStyle(
-        "cell", fontName=FONT, fontSize=BODY_SIZE, leading=14, textColor=INK
-    ),
-    "head": ParagraphStyle(
-        "head", fontName=BOLD, fontSize=BODY_SIZE - 1, leading=13, textColor=INK
+        spaceBefore=2,
+        spaceAfter=6,
     ),
     "note": ParagraphStyle(
         "note",
         fontName=FONT,
         fontSize=BODY_SIZE - 2,
-        leading=12,
+        leading=BODY_SIZE + 2,
         textColor=MUTED,
         alignment=TA_LEFT,
+        spaceBefore=2,
         spaceAfter=3,
     ),
     "callout": ParagraphStyle(
         "callout",
         fontName=FONT,
         fontSize=BODY_SIZE - 1,
-        leading=13,
+        leading=BODY_SIZE + 3,
         textColor=INK,
         backColor=colors.HexColor("#fff4d6"),
-        borderPadding=5,
-        spaceBefore=8,
+        borderPadding=6,
+        spaceBefore=10,
         spaceAfter=4,
     ),
 }
 
 
-def para(text: str, style: str = "cell") -> Paragraph:
+def para(text: str, style: str) -> Paragraph:
     """A paragraph of plain ``text`` (escaped: a name may hold ``&``)."""
     return Paragraph(escape(text), STYLES[style])
 
@@ -187,69 +190,90 @@ def signed_dollars(value: str) -> str:
 # --- tables -------------------------------------------------------------------
 
 
-def facts(rows: list[tuple[str, str]]) -> Table:
-    """A two-column table of labels and their values."""
-    table = Table(
-        [[para(label), para(value)] for label, value in rows],
-        colWidths=[WIDTH * 0.45, WIDTH * 0.55],
-    )
-    table.setStyle(
-        TableStyle(
-            [
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LINEBELOW", (0, 0), (-1, -2), 0.5, RULE),
-                ("TOPPADDING", (0, 0), (-1, -1), 3),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-            ]
-        )
-    )
-    return table
+def natural_widths(
+    head: Optional[list[str]], rows: list[list[str]], size: float
+) -> list[float]:
+    """Each column's width with its widest cell on one line at ``size``
+    (the head in bold), padding included."""
+    lines = ([(head, BOLD)] if head else []) + [(row, FONT) for row in rows]
+    columns = len(lines[0][0])
+    return [
+        max(stringWidth(row[i], font, size) for row, font in lines) + 2 * PADDING
+        for i in range(columns)
+    ]
 
 
-def grid(
-    head: list[str],
+def fit(head: Optional[list[str]], rows: list[list[str]]) -> tuple[float, list[float]]:
+    """The largest size, from ``BODY_SIZE`` down to ``MIN_TABLE_SIZE``, at
+    which every cell fits on one line across the page, and the columns'
+    widths at it (the smallest size if none fits)."""
+    size: float = BODY_SIZE
+    while True:
+        widths = natural_widths(head, rows, size)
+        if sum(widths) <= WIDTH or size <= MIN_TABLE_SIZE:
+            return size, widths
+        size -= TABLE_SIZE_STEP
+
+
+def table(
     rows: list[list[str]],
-    first: float,
-    bold_last: bool = False,
+    head: Optional[list[str]] = None,
+    total: bool = False,
 ) -> Table:
-    """A table with a shaded head row; the first column is ``first`` of
-    the width and left-aligned, the others share the rest, right-aligned."""
-    rest = len(head) - 1
-    right = ParagraphStyle("right", parent=STYLES["cell"], alignment=2)
-    right_head = ParagraphStyle("right_head", parent=STYLES["head"], alignment=2)
-    data = [
-        [para(head[0], "head")]
-        + [Paragraph(escape(text), right_head) for text in head[1:]]
-    ]
-    for row in rows:
-        data.append(
-            [para(row[0])] + [Paragraph(escape(text), right) for text in row[1:]]
-        )
-    table = Table(
-        data,
-        colWidths=[WIDTH * first] + [WIDTH * (1 - first) / rest] * rest,
-        repeatRows=1,
-    )
+    """A table of one-line cells, at the largest size they fit (``fit``).
+    With a ``head`` it is a grid: a shaded head row, the first column on
+    the left and the others right-aligned, sharing the page's spare width.
+    Without, it is two columns of labels and values, both on the left.
+    ``total``: the last row is a total, with a rule above it."""
+    size, widths = fit(head, rows)
+    spare = max(WIDTH - sum(widths), 0)
+    if head:
+        share = spare / (len(widths) - 1)
+        widths = [widths[0]] + [width + share for width in widths[1:]]
+    else:
+        widths = [widths[0], widths[1] + spare]
+    data = ([head] if head else []) + rows
+    result = Table(data, colWidths=widths, repeatRows=1 if head else 0)
     style = [
-        ("BACKGROUND", (0, 0), (-1, 0), SHADE),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LINEBELOW", (0, 0), (-1, -1), 0.5, RULE),
+        ("FONTNAME", (0, 0), (-1, -1), FONT),
+        ("FONTSIZE", (0, 0), (-1, -1), size),
+        ("LEADING", (0, 0), (-1, -1), size * 1.2),
+        ("TEXTCOLOR", (0, 0), (-1, -1), INK),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), PADDING),
+        ("RIGHTPADDING", (0, 0), (-1, -1), PADDING),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LINEBELOW", (0, 0), (-1, -2 if not head else -1), 0.5, RULE),
     ]
-    if bold_last:
+    if head:
+        style += [
+            ("FONTNAME", (0, 0), (-1, 0), BOLD),
+            ("BACKGROUND", (0, 0), (-1, 0), SHADE),
+            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+        ]
+    if total:
         style.append(("LINEABOVE", (0, -1), (-1, -1), 1, INK))
-    table.setStyle(TableStyle(style))
-    return table
+    result.setStyle(TableStyle(style))
+    result.fitted_size = size
+    return result
 
 
-def section(title: str, *body: Flowable, explain: Optional[str] = None) -> Flowable:
+def section(
+    title: str, *body: Flowable, explain: Optional[str] = None
+) -> list[Flowable]:
     """A heading, an optional line saying what it counts, and its body,
     kept on one page."""
-    parts: list[Flowable] = [para(title, "heading")]
+    flow: list[Flowable] = [para(title, "heading")]
     if explain:
-        parts.append(para(explain, "explain"))
-    return KeepTogether([*parts, *body])
+        flow.append(para(explain, "explain"))
+    for part in body:
+        # A KeepTogether inside another one breaks the page before it.
+        if isinstance(part, KeepTogether):
+            flow += part._content  # pylint: disable=protected-access
+        else:
+            flow.append(part)
+    return [KeepTogether(flow)]
 
 
 # --- the sections -------------------------------------------------------------
@@ -282,7 +306,12 @@ def header(digest: dict[str, Any]) -> list[Flowable]:
     return flow
 
 
-def everything(digest: dict[str, Any]) -> Flowable:
+def facts(rows: list[tuple[str, str]]) -> Table:
+    """Labels and their values, two columns."""
+    return table([list(row) for row in rows])
+
+
+def everything(digest: dict[str, Any]) -> list[Flowable]:
     """Everything mailed, and the shipping sessions."""
     mailed = digest["mailed"]
     sessions = mailed["shipping_sessions"]
@@ -306,26 +335,33 @@ def everything(digest: dict[str, Any]) -> Flowable:
             dollars(part["avg_postage"]),
         ]
 
-    table = grid(
+    sessions_table = table(
         [
-            "Shipping sessions",
-            "Sessions",
-            "Mailings each",
-            "Weight each",
-            "Postage each",
-        ],
-        [
-            row("Large sessions (TDCJ boxes mailed)", sessions["large"]),
+            row("Large sessions", sessions["large"]),
             row("Smaller sessions", sessions["smaller"]),
             row("All sessions", sessions),
         ],
-        first=0.4,
-        bold_last=True,
+        ["", "Sessions", "Mailings each", "Weight each", "Postage each"],
+        total=True,
     )
-    return section("Everything we mailed", totals, Spacer(1, 8), table)
+    return section(
+        "Everything we mailed",
+        totals,
+        KeepTogether(
+            [
+                para(
+                    "Shipping sessions: a large session is a day we mailed "
+                    "TDCJ boxes; a smaller session is any other day we "
+                    "mailed something.",
+                    "explain",
+                ),
+                sessions_table,
+            ]
+        ),
+    )
 
 
-def tdcj(digest: dict[str, Any]) -> Flowable:
+def tdcj(digest: dict[str, Any]) -> list[Flowable]:
     """TDCJ: the total, then individual packages and boxes side by side."""
     line = digest["lines"]["tdcj"]
     individual, boxes, unsorted = line["individual"], line["boxes"], line["unsorted"]
@@ -333,10 +369,8 @@ def tdcj(digest: dict[str, Any]) -> Flowable:
         [
             ("Mailings (boxes and individual packages)", f"{line['packages']:,}"),
             ("Weight", pounds(line["weight_lb"])),
-            (
-                "Postage",
-                f"{dollars(line['postage'])} ({dollars(line['postage_per_lb'])} per pound)",
-            ),
+            ("Postage", dollars(line["postage"])),
+            ("Postage per pound", dollars(line["postage_per_lb"])),
         ]
     )
     per_person = dollars(boxes["postage_per_person_package"])
@@ -348,11 +382,7 @@ def tdcj(digest: dict[str, Any]) -> Flowable:
         return value if part["packages"] else ""
 
     parts = [individual, boxes]
-    columns = [
-        "",
-        "Individual packages (one package mailed to one person)",
-        "Boxes (one box mailed to a unit, holding several people's packages)",
-    ]
+    columns = ["", "Individual packages", "Boxes"]
     rows = [
         ["Mailings", f"{individual['packages']:,}", f"{boxes['packages']:,}"],
         [
@@ -371,8 +401,13 @@ def tdcj(digest: dict[str, Any]) -> Flowable:
         ],
         ["Postage per pound"] + [blank(p, dollars(p["postage_per_lb"])) for p in parts],
     ]
+    explain = (
+        "Individual packages: one package mailed to one person. Boxes: one "
+        "box mailed to a unit, holding several people's packages."
+    )
     if unsorted["packages"]:
-        columns.append("Not marked as either")
+        columns.append("Not marked")
+        explain += " Not marked: labels marked as neither."
         rows[0].append(f"{unsorted['packages']:,}")
         rows[1].append("")
         rows[2].append(pounds(unsorted["weight_lb"]))
@@ -381,28 +416,27 @@ def tdcj(digest: dict[str, Any]) -> Flowable:
         rows[5].append(dollars(unsorted["avg_postage"]))
         rows[6].append("")
         rows[7].append(dollars(unsorted["postage_per_lb"]))
-    body: list[Flowable] = [totals, Spacer(1, 8), grid(columns, rows, first=0.3)]
+    split: list[Flowable] = [para(explain, "explain"), table(rows, columns)]
     if partial:
-        body.append(Spacer(1, 3))
-        body.append(
+        split.append(
             para(
                 f"* Over the {boxes['linked_boxes']:,} boxes with requests "
                 f"matched to them, of {boxes['packages']:,}.",
                 "note",
             )
         )
-    return section("Texas state prisons (TDCJ): total", *body)
+    return section("Texas state prisons (TDCJ): total", totals, KeepTogether(split))
 
 
 OTHER_LINES = (
     ("federal", "Federal prisons"),
     ("county_jail", "County jails"),
     ("ice", "ICE detention centers"),
-    ("everywhere_else", "Everywhere else (mostly other states' prisons)"),
+    ("everywhere_else", "Everywhere else"),
 )
 
 
-def others(digest: dict[str, Any]) -> Flowable:
+def others(digest: dict[str, Any]) -> list[Flowable]:
     """The other destination lines (and Not yet sorted, if any)."""
     lines = digest["lines"]
     shown = list(OTHER_LINES)
@@ -425,11 +459,16 @@ def others(digest: dict[str, Any]) -> Flowable:
         )
     return section(
         "Other facilities",
-        grid(["", "Mailings", "Weight", "Postage", "Per pound"], rows, first=0.4),
+        KeepTogether(
+            [
+                table(rows, ["", "Mailings", "Weight", "Postage", "Per pound"]),
+                para("Everywhere else is mostly other states' prisons.", "note"),
+            ]
+        ),
     )
 
 
-def returns(digest: dict[str, Any]) -> Flowable:
+def returns(digest: dict[str, Any]) -> list[Flowable]:
     """The month's returns, and the places with the most."""
     found = digest["returns"]
     rows = [
@@ -443,12 +482,15 @@ def returns(digest: dict[str, Any]) -> Flowable:
     body: list[Flowable] = [facts(rows)]
     top = [entry for entry in found["by_facility"] if entry["returns"] >= 2]
     if top:
-        body.append(Spacer(1, 8))
         body.append(
-            grid(
-                ["Facilities with the most returns", "Returned"],
-                [[e["name"], f"{e['returns']:,}"] for e in top[:TOP_RETURNS]],
-                first=0.75,
+            KeepTogether(
+                [
+                    Spacer(1, 10),
+                    table(
+                        [[e["name"], f"{e['returns']:,}"] for e in top[:TOP_RETURNS]],
+                        ["Facilities with the most returns", "Returned"],
+                    ),
+                ]
             )
         )
     elif found["packages"]:
@@ -461,7 +503,7 @@ def returns(digest: dict[str, Any]) -> Flowable:
     )
 
 
-def compare(digest: dict[str, Any]) -> Flowable:
+def compare(digest: dict[str, Any]) -> list[Flowable]:
     """This month next to the previous one, and the year so far."""
     mailed = digest["mailed"]
     before = digest["previous_month"]
@@ -489,22 +531,26 @@ def compare(digest: dict[str, Any]) -> Flowable:
             f"{change['weight_lb']} lb",
             signed_dollars(change["postage"]),
         ],
-    ]
-    rows.append(
         [
-            f"Year so far ({date_range(start, year['through'])})",
+            "Year so far",
             f"{year['mailed']['packages']:,}",
             pounds(year["mailed"]["weight_lb"]),
             dollars(year["mailed"]["postage"]),
-        ]
-    )
-    table = grid(["", "Mailings", "Weight", "Postage"], rows, first=0.4, bold_last=True)
+        ],
+    ]
     sessions = count(year["shipping_sessions"]["count"], "shipping session")
     return section(
         "How this month compares",
-        table,
-        Spacer(1, 3),
-        para(f"The year so far had {sessions}.", "note"),
+        KeepTogether(
+            [
+                table(rows, ["", "Mailings", "Weight", "Postage"], total=True),
+                para(
+                    f"Year so far: {date_range(start, year['through'])}, "
+                    f"with {sessions}.",
+                    "note",
+                ),
+            ]
+        ),
     )
 
 
@@ -536,20 +582,18 @@ def notes(digest: dict[str, Any]) -> list[Flowable]:
             f"The year so far starts on {long_date(digest['data_starts'])}, "
             "the oldest label in IBP's records."
         )
-    return [para("About these figures", "heading")] + [
-        para(text, "note") for text in lines
-    ]
+    return section("About these figures", *(para(text, "note") for text in lines))
 
 
 def story(digest: dict[str, Any]) -> list[Flowable]:
     """Every flowable of the PDF, in order."""
     return [
         *header(digest),
-        everything(digest),
-        tdcj(digest),
-        others(digest),
-        returns(digest),
-        compare(digest),
+        *everything(digest),
+        *compare(digest),
+        *tdcj(digest),
+        *others(digest),
+        *returns(digest),
         *notes(digest),
     ]
 
@@ -582,7 +626,7 @@ def _render(digest: dict[str, Any]) -> bytes:
 
     def decorate(canvas, doc) -> None:
         canvas.saveState()
-        canvas.setFont(FONT, 8)
+        canvas.setFont(FONT, 9)
         canvas.setFillColor(MUTED)
         canvas.drawString(MARGIN, 0.5 * inch, footer)
         canvas.drawRightString(LETTER[0] - MARGIN, 0.5 * inch, f"Page {doc.page}")
