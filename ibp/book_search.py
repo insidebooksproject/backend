@@ -346,7 +346,7 @@ async def fetch_search_candidates(
                 return await provider(client, title, author)
             except (httpx.HTTPError, ValueError, ET.ParseError) as error:
                 logger.warning(
-                    "%s title search failed: %s", name, books.redact(str(error))
+                    "%s title search failed: %s", name, books.describe_error(error)
                 )
                 return None
 

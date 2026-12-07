@@ -27,6 +27,7 @@ import httpx
 from pydantic import BaseModel
 
 from .base import config
+from .scrub import scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +305,40 @@ def redact(message: str) -> str:
     return re.sub(r"key=[^&\s]+", "key=***", message)
 
 
+def describe_error(error: BaseException) -> str:
+    """A provider failure for the log: its class name, then why.
+
+    httpx's timeouts (``ReadTimeout``, ``ConnectTimeout``) have no text at
+    all, so the class name is often the only reason the log can give.
+
+    An HTTP status error is its code and standard reason phrase, and for a
+    redirect the host it went to: never its URLs, as the one asked for has
+    our API key and the search in it, and a redirect's ``Location`` is the
+    provider's to fill (a session, a token). The log line already names the
+    provider and the ISBN or title, so the digest groups one failure as one.
+
+    Any other text has its keys hidden (``ibp/scrub.py`` too).
+    """
+    name = type(error).__name__
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        text = f"{code} {httpx.codes.get_reason_phrase(code)}".strip()
+        host = redirect_host(error.response)
+        return f"{name}: {text} to {host}" if host else f"{name}: {text}"
+    text = scrub_secrets(redact(str(error))).strip()
+    return f"{name}: {text}" if text else name
+
+
+def redirect_host(response: httpx.Response) -> str:
+    """The host a redirect points to, or ``""`` if it isn't one (or has none)."""
+    if not response.has_redirect_location:
+        return ""
+    try:
+        return response.request.url.join(response.headers["location"]).host
+    except httpx.InvalidURL:
+        return ""
+
+
 async def fetch_candidates(isbn: str) -> dict[str, Candidate]:
     """Ask every provider at once; return the ones that know the ISBN."""
     timeout = config.getfloat("books", "timeout", fallback=DEFAULT_TIMEOUT)
@@ -316,7 +351,7 @@ async def fetch_candidates(isbn: str) -> dict[str, Candidate]:
                 return await provider(client, isbn)
             except (httpx.HTTPError, ValueError, ET.ParseError) as error:
                 logger.warning(
-                    "%s lookup of %s failed: %s", name, isbn, redact(str(error))
+                    "%s lookup of %s failed: %s", name, isbn, describe_error(error)
                 )
                 return None
 
@@ -407,7 +442,7 @@ async def ask_claude(
         logger.warning("Claude %s failed: HTTP %s", what, error.status_code)
         return None
     except anthropic.APIConnectionError as error:
-        logger.warning("Claude %s failed: %s", what, error)
+        logger.warning("Claude %s failed: %s", what, describe_error(error))
         return None
     finally:
         await client.close()

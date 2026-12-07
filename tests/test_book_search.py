@@ -346,15 +346,68 @@ def test_fetch_search_candidates_provider_error(monkeypatch, caplog):
     """Any provider failing is None (the key is redacted from the log)."""
 
     async def broken(_client, _title, _author):
-        raise httpx.ConnectError("down at https://x/?key=secret")
+        raise httpx.ConnectError("down at https://x/?key=hunter2")
 
     async def found(_client, _title, _author):
         return [Candidate(title="One")]
 
     monkeypatch.undo()
+    # Alembic's fileConfig (run by the migration tests) disables loggers that
+    # already exist, this one among them.
+    monkeypatch.setattr(book_search.logger, "disabled", False)
     monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"a": found, "b": broken})
     assert asyncio.run(book_search.fetch_search_candidates("t", "a")) is None
-    assert "secret" not in caplog.text and "key=***" in caplog.text
+    assert "hunter2" not in caplog.text
+    assert "b title search failed: ConnectError: down at https://x/?key=<secret>" in (
+        caplog.text
+    )
+
+
+def test_fetch_search_candidates_logs_timeout_reason(monkeypatch, caplog):
+    """A timeout, whose text is empty, is still logged with a reason."""
+
+    async def slow(_client, _title, _author):
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(book_search.logger, "disabled", False)
+    monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"google": slow})
+    with caplog.at_level("WARNING", logger=book_search.logger.name):
+        assert asyncio.run(book_search.fetch_search_candidates("t", "a")) is None
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert record.getMessage() == "google title search failed: ReadTimeout"
+
+
+def test_google_rate_limit_logs_its_status_not_its_url(monkeypatch, caplog):
+    """Google's HTTP 429 is logged by its class, code and reason, the same
+    for a short title and a long one: the URL asked for (our API key and the
+    title in it) is left out."""
+
+    def rate_limited(request):
+        return httpx.Response(429, request=request)
+
+    async def google(_client, title, author):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(rate_limited)
+        ) as client:
+            return await book_search.google_search(client, title, author)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(book_search.logger, "disabled", False)
+    monkeypatch.setattr(book_search, "setting", lambda _option: "goog-key-123")
+    monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"google": google})
+    long_title = (
+        "The Autobiography of Malcolm X: As Told to Alex Haley, with a New Introduction"
+    )
+    for title in ("Short Book", long_title):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=book_search.logger.name):
+            assert asyncio.run(book_search.fetch_search_candidates(title, "A")) is None
+        [record] = caplog.records
+        assert record.getMessage() == (
+            "google title search failed: HTTPStatusError: 429 Too Many Requests"
+        )
 
 
 # --- Guard ---------------------------------------------------------------------

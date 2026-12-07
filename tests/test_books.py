@@ -6,6 +6,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import anthropic
 import httpx
 import pytest
 import sqlalchemy
@@ -105,6 +106,179 @@ def test_fetch_candidates_skips_failures(monkeypatch):
     )
     candidates = asyncio.run(books.fetch_candidates(HOBBIT))
     assert list(candidates) == ["b", "d"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # httpx's timeouts have no text: the class name is the reason.
+        (httpx.ReadTimeout(""), "ReadTimeout"),
+        (httpx.ConnectError("down"), "ConnectError: down"),
+        (
+            httpx.ConnectError("down at https://x/?key=secret&q=1"),
+            "ConnectError: down at https://x/?key=<secret>&q=1",
+        ),
+        (
+            httpx.ConnectError("refused with token=t0k1 "),
+            "ConnectError: refused with token=<secret>",
+        ),
+        (ValueError("bad JSON"), "ValueError: bad JSON"),
+    ],
+)
+def test_describe_error(error, expected):
+    """A provider failure is its class name, then its text with keys hidden."""
+    assert books.describe_error(error) == expected
+
+
+def test_fetch_candidates_logs_timeout_reason(monkeypatch, caplog):
+    """A timeout, whose text is empty, is still logged with a reason."""
+
+    async def slow(_client, _isbn):
+        raise httpx.ReadTimeout("")
+
+    # Alembic's fileConfig (run by the migration tests) disables loggers that
+    # already exist, this one among them.
+    monkeypatch.setattr(books.logger, "disabled", False)
+    monkeypatch.setattr(books, "PROVIDERS", {"openlibrary": slow})
+    with caplog.at_level("WARNING", logger=books.logger.name):
+        assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert record.getMessage() == (
+        f"openlibrary lookup of {HOBBIT} failed: ReadTimeout"
+    )
+
+
+def status_error(status, location=None, query=f"isbn:{HOBBIT}"):
+    """The error httpx raises for a Google Books response of ``status``."""
+    request = httpx.Request(
+        "GET",
+        "https://www.googleapis.com/books/v1/volumes",
+        params={"q": query, "key": "secret-key"},
+    )
+    headers = {"Location": location} if location else {}
+    response = httpx.Response(status, headers=headers, request=request)
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        response.raise_for_status()
+    return caught.value
+
+
+def logged_lookup_failure(monkeypatch, caplog, error):
+    """The warning ``fetch_candidates`` logs when Google raises ``error``."""
+
+    async def failing(_client, _isbn):
+        raise error
+
+    monkeypatch.setattr(books.logger, "disabled", False)
+    monkeypatch.setattr(books, "PROVIDERS", {"google": failing})
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=books.logger.name):
+        assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    return record.getMessage()
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (404, "Not Found"),
+        (429, "Too Many Requests"),
+        (500, "Internal Server Error"),
+        (503, "Service Unavailable"),
+    ],
+)
+def test_fetch_candidates_logs_http_status(monkeypatch, caplog, status, reason):
+    """An HTTP error is logged by its class, code and reason, never by the
+    URL asked for (our API key and the search are in it)."""
+    message = logged_lookup_failure(monkeypatch, caplog, status_error(status))
+    assert message == (
+        f"google lookup of {HOBBIT} failed: HTTPStatusError: {status} {reason}"
+    )
+    assert "googleapis" not in message and "secret-key" not in message
+
+
+@pytest.mark.parametrize(
+    ("location", "host"),
+    [
+        (
+            "https://example.invalid/?sessionId=AbC44z9fa3N.Xx34Mv7v9aY",
+            "example.invalid",
+        ),
+        ("https://example.invalid/s1/a?token=t0k1&key=p1'p2", "example.invalid"),
+        ("https://user:pw@example.invalid/", "example.invalid"),
+        # A relative location is on the provider's own host.
+        ("/catalog/Charlotte's-Web?session=s3ss10n", "www.googleapis.com"),
+    ],
+)
+def test_fetch_candidates_logs_only_a_redirects_host(
+    monkeypatch, caplog, location, host
+):
+    """A redirect is logged by where it went, its host only: whatever the
+    provider put in the path or query (a session, a token) never appears."""
+    message = logged_lookup_failure(
+        monkeypatch, caplog, status_error(302, location=location)
+    )
+    assert message == (
+        f"google lookup of {HOBBIT} failed: HTTPStatusError: 302 Found to {host}"
+    )
+    for secret in ("AbC44z9fa3N", "t0k1", "p2", "pw", "s3ss10n", "Charlotte", "/"):
+        assert secret not in message
+
+
+def test_status_errors_are_one_message_whatever_the_search():
+    """The same failure for a short search and a long one (a Japanese title,
+    percent-encoded), or redirected to different paths on one host, is the
+    same message, so one digest group: nothing in it varies with the request."""
+    queries = ("intitle:Kokoro", "intitle:" + "吾輩は猫である、名前はまだ無い。" * 4)
+    for status, locations in (
+        (429, (None,)),
+        (302, ("https://x.invalid/catalog/Charlotte's-Web", "https://x.invalid/b")),
+    ):
+        messages = {
+            books.describe_error(status_error(status, location, query))
+            for query in queries
+            for location in locations
+        }
+        assert len(messages) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        anthropic.APITimeoutError(request=httpx.Request("POST", "https://x")),
+        anthropic.APIConnectionError(request=httpx.Request("POST", "https://x")),
+    ],
+)
+def test_ask_claude_logs_connection_error_type(monkeypatch, caplog, error):
+    """A Claude connection failure names its class as well as its text."""
+
+    class Messages:  # pylint: disable=too-few-public-methods
+        """A fake ``messages`` whose ``parse`` fails."""
+
+        async def parse(self, **_kwargs):
+            """Fail."""
+            raise error
+
+    class Client:  # pylint: disable=too-few-public-methods
+        """A fake ``AsyncAnthropic``."""
+
+        def __init__(self, **_kwargs):
+            self.messages = Messages()
+
+        async def close(self):
+            """Nothing to close."""
+
+    monkeypatch.setattr(books.anthropic, "AsyncAnthropic", Client)
+    monkeypatch.setattr(books, "setting", lambda option, fallback="": "sk-test")
+    monkeypatch.setattr(books.logger, "disabled", False)
+    with caplog.at_level("WARNING", logger=books.logger.name):
+        assert asyncio.run(books.merge_with_claude(HOBBIT, {})) is None
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert record.getMessage() == (
+        f"Claude merge of {HOBBIT} failed: {type(error).__name__}: {error}"
+    )
 
 
 CANDIDATES = {
