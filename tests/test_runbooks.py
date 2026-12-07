@@ -158,13 +158,17 @@ def sandbox(tmp_path: Path) -> Path:
     home = root / "home"
     (home / ".config" / "ibp-shipment-sync").mkdir(parents=True)
     (home / "backups" / "ibp").mkdir(parents=True)
-    (home / "backups" / "ibp" / "data-X.db.zst").write_text("backup database\n")
+    backup = home / "backups" / "ibp" / "data-X.db.zst"
+    backup.write_text("backup database\n")
+    # The upgrade's record of the backup it took before switching to X.
+    (srv / ".backup-before-X").write_text(f"{backup}\n")
     return root
 
 
 def without_upgrade_save(root: Path) -> Path:
-    """The sandbox before an upgrade: no saved .env yet."""
+    """The sandbox before an upgrade: no saved .env or pinned backup yet."""
     (root / "srv" / "ibp" / ".env.pre-X").unlink()
+    (root / "srv" / "ibp" / ".backup-before-X").unlink()
     return root
 
 
@@ -172,7 +176,6 @@ def script_for(block: str, root: Path) -> str:
     """``block`` pointed at the sandbox, its placeholders filled in."""
     script = block.replace("~/.local/bin/ibp-shipment-sync --", "ibp_sync --")
     script = script.replace("<checkout of the new tag>", str(root / "checkout"))
-    script = script.replace("<pinned backup>", "~/backups/ibp/data-X.db.zst")
     for placeholder in ("<new tag>", "<before upgrade>"):
         script = script.replace(placeholder, "X")
     for path in ("/srv/ibp", "/etc/systemd/system", "/path/to/migrated.db"):
@@ -508,6 +511,49 @@ def test_rollback_says_how_to_put_the_timer_back_once_healthy(
         f"put the timer back as it was before the upgrade ({resume};" in result.output
     )
     assert not [s for s in result.steps if s.startswith((ENABLE, START))]
+
+
+def test_rollback_restores_the_backup_its_upgrade_pinned(tmp_path):
+    """The reported case: an earlier upgrade's pin has the same schema and
+    passes every check. The block reads the backup from the upgrade's
+    record, never a path pasted in, and says which it restores."""
+    root = sandbox(tmp_path)
+    pinned = root / "home" / "backups" / "ibp-pinned"
+    pinned.mkdir()
+    (pinned / "before-W-old.db.zst").write_text("an earlier upgrade's pin\n")
+    (pinned / "before-X-new.db.zst").write_text("this upgrade's pin\n")
+    srv = root / "srv" / "ibp"
+    (srv / ".backup-before-W").write_text(f"{pinned / 'before-W-old.db.zst'}\n")
+    (srv / ".backup-before-X").write_text(f"{pinned / 'before-X-new.db.zst'}\n")
+    result = run_block(root, rollback_block())
+    assert result.status == 0, result.output
+    assert (srv / "data" / "data.db").read_text() == "this upgrade's pin\n"
+    assert (
+        "Rolling back to the backup taken before X: "
+        f"{pinned / 'before-X-new.db.zst'}" in result.output
+    )
+
+
+@pytest.mark.parametrize("broken", ["no record", "empty record", "no file", "empty"])
+def test_rollback_without_its_pinned_backup_changes_nothing(tmp_path, broken):
+    """No record of the pinned backup, or one naming a missing or empty
+    file, stops the rollback before it stops or changes anything."""
+    root = sandbox(tmp_path)
+    record = root / "srv" / "ibp" / ".backup-before-X"
+    backup = root / "home" / "backups" / "ibp" / "data-X.db.zst"
+    if broken == "no record":
+        record.unlink()
+    elif broken == "empty record":
+        record.write_text("")
+    elif broken == "no file":
+        backup.unlink()
+    else:
+        backup.write_text("")
+    result = run_block(root, rollback_block())
+    assert result.status != 0
+    assert "NOT ROLLED BACK: .backup-before-X names no pinned backup" in result.output
+    assert result.steps == ["cd /srv/ibp"]
+    assert (root / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
 
 
 @pytest.mark.parametrize("missing", ["file", "tag"])

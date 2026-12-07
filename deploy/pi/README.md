@@ -441,10 +441,14 @@ compose logs --tail 50 ibp-backend`) naming a revision alembic can't
 locate, and changes nothing. A release that adds a file under
 `alembic/versions/` migrates (`git diff --stat <previous tag> <new tag> --
 alembic/versions` in a checkout of this repo). Then restore the backup
-taken just before the upgrade with the block below, `<pinned backup>` in
-it replaced by the path in `/srv/ibp/.backup-before-<new tag>` (`cat` it;
-the upgrade printed it too; it is pinned in `~/backups/ibp-pinned/`,
-outside the backups `ibp-backup` prunes). Run it as `jstarr`, not with
+taken just before the upgrade with the block below. It reads that
+backup's path from `/srv/ibp/.backup-before-<new tag>`, which the upgrade
+wrote (and printed), and says which it is: it is pinned in
+`~/backups/ibp-pinned/`, outside the backups `ibp-backup` prunes. Don't
+substitute another backup by hand: an earlier upgrade's pin has the same
+schema, passes every check and silently loses the writes made since; if
+the record is missing, write a path into it only once you are sure that
+backup was taken just before this upgrade. Run it as `jstarr`, not with
 `sudo`: it takes the sync's run lock in your home (it stops, changing
 nothing, if you aren't the owner of `/srv/ibp/data`). Writes since then
 are lost, but the database it replaces is kept, with its SQLite side
@@ -491,11 +495,19 @@ old wrappers are in place:
       }
       previous_tag=$(setting "$previous" IBP_TAG)
       [ -n "$previous_tag" ] || { echo "NOT ROLLED BACK: $previous names no IBP_TAG; nothing was changed"; exit 1; }
+      # The backup this upgrade pinned just before it switched, as it named
+      # it: an older pin (an earlier upgrade's) has the same schema and would
+      # pass every check below, losing the writes made since.
+      pin=.backup-before-<new tag>
+      pinned=""
+      if [ -s "$pin" ]; then read -r pinned < "$pin"; fi
+      [ -n "$pinned" ] && [ -s "$pinned" ] || { echo "NOT ROLLED BACK: $pin names no pinned backup that exists and isn't empty; nothing was changed"; exit 1; }
+      echo "Rolling back to the backup taken before <new tag>: $pinned"
       # A fresh staging file, so no older one can be taken for this backup.
       mkdir -p ~/restore
       staging=~/restore/data-$EPOCHSECONDS-$$.db
       rm -f "$staging"
-      zstd -d <pinned backup> -o "$staging" || { echo "NOT ROLLED BACK: the backup did not decompress; nothing was changed"; exit 1; }
+      zstd -d "$pinned" -o "$staging" || { echo "NOT ROLLED BACK: the backup did not decompress; nothing was changed"; exit 1; }
       check=$(sqlite3 "$staging" 'PRAGMA integrity_check;') || check="failed"
       [ "$check" = ok ] || { echo "NOT ROLLED BACK: the backup failed its integrity check; nothing was changed; pick another backup"; exit 1; }
       # ibp-backup's check: tables both the legacy and the new schema have.
