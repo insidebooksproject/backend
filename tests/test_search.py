@@ -4,9 +4,10 @@
 
 import asyncio
 import datetime
+import json
 
 import pytest
-from ibp import models, providers
+from ibp import error_log, models, providers
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
 
@@ -359,6 +360,9 @@ def test_name_search_logs_a_provider_outage_once(client, seeded, monkeypatch, ca
     assert data["errors"] == ["curl command timed out after 5.0 seconds."]
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert [r.name for r in errors] == [providers.base.fbop.LOGGER.name]
+    # Rule 1: the error log line carries the exception (its traceback).
+    event = json.loads(error_log.JsonFormatter().format(errors[0]))
+    assert "TimeoutError: curl command timed out" in event["exc"]
 
 
 def test_name_search_orders_same_name_by_freshness(client, seeded, by_name):
