@@ -730,6 +730,16 @@ def test_returns_tell_apart_institutions_of_one_name(api_db, reader):
 # --- invariants on random data -----------------------------------------------------
 
 
+def check_sessions(sessions: dict[str, Any], packages: int) -> None:
+    """The large and smaller sessions add up to all of them."""
+    large, smaller = sessions["large"], sessions["smaller"]
+    assert large["count"] + smaller["count"] == sessions["count"]
+    assert large["packages"] + smaller["packages"] == packages == sessions["packages"]
+    for part in (large, smaller):
+        assert part["count"] <= part["packages"]
+        assert (part["count"] == 0) == (part["packages"] == 0)
+
+
 def check_invariants(found: dict[str, Any], month: Month) -> None:
     """Every invariant of the digest (README, Shipping digest)."""
     lines = found["lines"]
@@ -767,18 +777,9 @@ def check_invariants(found: dict[str, Any], month: Month) -> None:
         )
         assert count <= packages
         assert (count == 0) == (packages == 0)
-        sessions = block["shipping_sessions"]
-        large, smaller = sessions["large"], sessions["smaller"]
-        assert large["count"] + smaller["count"] == count
-        assert (
-            large["packages"] + smaller["packages"] == packages == sessions["packages"]
-        )
-        for part in (large, smaller):
-            assert part["count"] <= part["packages"]
-            assert (part["count"] == 0) == (part["packages"] == 0)
-    boxes = found["lines"]["tdcj"]["boxes"]["packages"]
+        check_sessions(block["shipping_sessions"], packages)
     large = found["mailed"]["shipping_sessions"]["large"]
-    assert large["count"] <= boxes <= large["packages"]
+    assert large["count"] <= lines["tdcj"]["boxes"]["packages"] <= large["packages"]
     assert (
         found["not_counted"]["unscanned_recent"]
         <= found["not_counted"]["unscanned"]["labels"]
