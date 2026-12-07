@@ -5,6 +5,8 @@
 import copy
 import io
 import json
+import os
+from pathlib import Path
 from typing import Any, Iterable
 
 import pytest
@@ -312,3 +314,49 @@ def test_a_missing_figure_is_not_a_digest(november):
     with pytest.raises(NotADigest):
         render(check(november))
     assert run(json.dumps(november).encode()) == (65, b"")
+
+
+# --- the fixed format --------------------------------------------------------------
+
+DATA = Path(__file__).resolve().parent / "data"
+EXAMPLE = DATA / "shipping_digest_example.json"
+LAYOUT = DATA / "shipping_digest_pdf_layout.txt"
+
+
+def layout(flowables: Iterable[Any], depth: int = 0) -> list[str]:
+    """Every paragraph (its style and text) and table (its size and cells)
+    of ``flowables``, in order, a kept-together group indented."""
+    lines: list[str] = []
+    pad = "  " * depth
+    for item in flowables:
+        if isinstance(item, KeepTogether):
+            lines.append(f"{pad}keep together:")
+            content = item._content  # pylint: disable=protected-access
+            lines += layout(content, depth + 1)
+        elif isinstance(item, Paragraph):
+            lines.append(
+                f"{pad}{item.style.name} {item.style.fontSize}pt: {item.getPlainText()}"
+            )
+        elif isinstance(item, Table):
+            cells = item._cellvalues  # pylint: disable=protected-access
+            lines.append(
+                f"{pad}table {item.fitted_size}pt, head {bool(item.repeatRows)}:"
+            )
+            lines += [f"{pad}  | " + " | ".join(row) for row in cells]
+        else:
+            lines.append(f"{pad}{type(item).__name__}")
+    return lines
+
+
+def test_the_format_is_fixed():
+    """The PDF of a fixed, invented digest is laid out exactly as recorded
+    in tests/data/shipping_digest_pdf_layout.txt: wording, order, styles,
+    sizes, every cell, and its page count. The format is fixed on purpose
+    (Beki's markup, 2026-12-07): change it only when asked, and then record
+    the new layout with IBP_UPDATE_LAYOUT=1 and review its diff."""
+    found = check(json.loads(EXAMPLE.read_text()))
+    pages = render(found).count(b"/Type /Page\n")
+    text = "\n".join([f"pages: {pages}", *layout(story(found))]) + "\n"
+    if os.environ.get("IBP_UPDATE_LAYOUT") == "1":
+        LAYOUT.write_text(text)
+    assert text == LAYOUT.read_text()

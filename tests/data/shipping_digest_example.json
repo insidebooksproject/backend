@@ -1,0 +1,267 @@
+{
+  "schema": 2,
+  "month": "2026-11",
+  "timezone": "America/Chicago",
+  "generated_at": "2026-12-08T15:00:00Z",
+  "month_ended": true,
+  "complete": true,
+  "data_starts": "2025-11-01",
+  "data_ends": "2026-12-07",
+  "mailed": {
+    "packages": 242,
+    "weight_tenths_oz": 236896,
+    "postage_cents": 182849,
+    "weight_lb": "1,480.6",
+    "postage": "1,828.49",
+    "avg_lb": "6.1",
+    "avg_postage": "7.56",
+    "postage_per_lb": "1.23",
+    "shipping_sessions": {
+      "count": 7,
+      "packages": 242,
+      "avg_packages": "34.6",
+      "avg_lb": "211.5",
+      "avg_postage": "261.21",
+      "large": {
+        "count": 3,
+        "packages": 185,
+        "avg_packages": "61.7",
+        "avg_lb": "430.0",
+        "avg_postage": "467.33"
+      },
+      "smaller": {
+        "count": 4,
+        "packages": 57,
+        "avg_packages": "14.3",
+        "avg_lb": "47.6",
+        "avg_postage": "106.62"
+      }
+    }
+  },
+  "lines": {
+    "tdcj": {
+      "packages": 148,
+      "weight_tenths_oz": 187312,
+      "postage_cents": 129054,
+      "weight_lb": "1,170.7",
+      "postage": "1,290.54",
+      "avg_lb": "7.9",
+      "avg_postage": "8.72",
+      "postage_per_lb": "1.10",
+      "individual": {
+        "packages": 58,
+        "weight_tenths_oz": 24080,
+        "postage_cents": 30310,
+        "weight_lb": "150.5",
+        "postage": "303.10",
+        "avg_lb": "2.6",
+        "avg_postage": "5.23",
+        "postage_per_lb": "2.01"
+      },
+      "boxes": {
+        "packages": 90,
+        "weight_tenths_oz": 163232,
+        "postage_cents": 98744,
+        "weight_lb": "1,020.2",
+        "postage": "987.44",
+        "avg_lb": "11.3",
+        "avg_postage": "10.97",
+        "postage_per_lb": "0.97",
+        "people_packages": 447,
+        "linked_boxes": 86,
+        "postage_per_person_package": "2.03"
+      },
+      "unsorted": {
+        "packages": 0,
+        "weight_tenths_oz": 0,
+        "postage_cents": 0,
+        "weight_lb": "0.0",
+        "postage": "0.00",
+        "avg_lb": null,
+        "avg_postage": null,
+        "postage_per_lb": null
+      }
+    },
+    "federal": {
+      "packages": 12,
+      "weight_tenths_oz": 5600,
+      "postage_cents": 6512,
+      "weight_lb": "35.0",
+      "postage": "65.12",
+      "avg_lb": "2.9",
+      "avg_postage": "5.43",
+      "postage_per_lb": "1.86"
+    },
+    "county_jail": {
+      "packages": 33,
+      "weight_tenths_oz": 20544,
+      "postage_cents": 20190,
+      "weight_lb": "128.4",
+      "postage": "201.90",
+      "avg_lb": "3.9",
+      "avg_postage": "6.12",
+      "postage_per_lb": "1.57"
+    },
+    "ice": {
+      "packages": 40,
+      "weight_tenths_oz": 18864,
+      "postage_cents": 21960,
+      "weight_lb": "117.9",
+      "postage": "219.60",
+      "avg_lb": "2.9",
+      "avg_postage": "5.49",
+      "postage_per_lb": "1.86"
+    },
+    "everywhere_else": {
+      "packages": 9,
+      "weight_tenths_oz": 4576,
+      "postage_cents": 5133,
+      "weight_lb": "28.6",
+      "postage": "51.33",
+      "avg_lb": "3.2",
+      "avg_postage": "5.70",
+      "postage_per_lb": "1.79",
+      "by_category": {
+        "state_prison": 6,
+        "other_institution": 1,
+        "private": 2
+      }
+    },
+    "uncategorized": {
+      "packages": 0,
+      "weight_tenths_oz": 0,
+      "postage_cents": 0,
+      "weight_lb": "0.0",
+      "postage": "0.00",
+      "avg_lb": null,
+      "avg_postage": null,
+      "postage_per_lb": null,
+      "undecided": {
+        "packages": 0,
+        "weight_tenths_oz": 0,
+        "postage_cents": 0,
+        "weight_lb": "0.0",
+        "postage": "0.00",
+        "avg_lb": null,
+        "avg_postage": null,
+        "postage_per_lb": null,
+        "keys": 0
+      },
+      "unkeyed": {
+        "packages": 0,
+        "weight_tenths_oz": 0,
+        "postage_cents": 0,
+        "weight_lb": "0.0",
+        "postage": "0.00",
+        "avg_lb": null,
+        "avg_postage": null,
+        "postage_per_lb": null
+      }
+    }
+  },
+  "returns": {
+    "packages": 21,
+    "weight_tenths_oz": 16208,
+    "postage_cents": 14390,
+    "weight_lb": "101.3",
+    "postage": "143.90",
+    "avg_lb": "4.8",
+    "avg_postage": "6.85",
+    "postage_per_lb": "1.42",
+    "by_facility": [
+      {
+        "name": "Example County Correctional Complex",
+        "line": "county_jail",
+        "returns": 9
+      },
+      {
+        "name": "Sample County Jail",
+        "line": "county_jail",
+        "returns": 4
+      },
+      {
+        "name": "Example ICE Processing Center",
+        "line": "ice",
+        "returns": 2
+      },
+      {
+        "name": "Example Unit",
+        "line": "tdcj",
+        "returns": 1
+      }
+    ],
+    "unnamed": 5
+  },
+  "previous_month": {
+    "month": "2026-10",
+    "mailed": {
+      "packages": 371,
+      "weight_tenths_oz": 424000,
+      "postage_cents": 309875,
+      "weight_lb": "2,650.0",
+      "postage": "3,098.75",
+      "avg_lb": "7.1",
+      "avg_postage": "8.35",
+      "postage_per_lb": "1.17"
+    },
+    "change": {
+      "packages": "-129",
+      "weight_lb": "-1,169.4",
+      "postage": "-1,270.26"
+    }
+  },
+  "year_to_date": {
+    "from": "2026-01-01",
+    "through": "2026-11-30",
+    "mailed": {
+      "packages": 3510,
+      "weight_tenths_oz": 4472048,
+      "postage_cents": 3135010,
+      "weight_lb": "27,950.3",
+      "postage": "31,350.10",
+      "avg_lb": "8.0",
+      "avg_postage": "8.93",
+      "postage_per_lb": "1.12"
+    },
+    "shipping_sessions": {
+      "count": 76,
+      "packages": 3510,
+      "avg_packages": "46.2",
+      "avg_lb": "367.8",
+      "avg_postage": "412.50",
+      "large": {
+        "count": 30,
+        "packages": 2800,
+        "avg_packages": "93.3",
+        "avg_lb": "833.3",
+        "avg_postage": "866.67"
+      },
+      "smaller": {
+        "count": 46,
+        "packages": 710,
+        "avg_packages": "15.4",
+        "avg_lb": "64.1",
+        "avg_postage": "116.31"
+      }
+    }
+  },
+  "not_counted": {
+    "refunded_unscanned": {
+      "labels": 3,
+      "postage_cents": 2215
+    },
+    "refunded_scanned": {
+      "labels": 0,
+      "postage_cents": 0
+    },
+    "unscanned": {
+      "labels": 0,
+      "postage_cents": 0
+    },
+    "unscanned_recent": 0
+  },
+  "data_quality": {
+    "labels_without_weight": 0,
+    "labels_without_postage": 0
+  }
+}

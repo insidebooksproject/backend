@@ -1,0 +1,72 @@
+pages: 3
+org 11pt: INSIDE BOOKS PROJECT
+title 26pt: Shipping digest: November 2026
+subtitle 13pt: Postage labels bought in November 2026, from IBP's shipping records (prepared December 8, 2026).
+keep together:
+  heading 17pt: Everything we mailed
+  table 14pt, head False:
+    | Mailings (boxes and individual packages) | 242
+    | Weight | 1,480.6 lb
+    | Postage | $1,828.49
+    | Postage per pound | $1.23
+  explain 13pt: Shipping sessions: a large session is a day we mailed TDCJ boxes; a smaller session is any other day we mailed something.
+  table 14pt, head True:
+    |  | Sessions | Mailings each | Weight each | Postage each
+    | Large sessions | 3 | 61.7 | 430.0 lb | $467.33
+    | Smaller sessions | 4 | 14.3 | 47.6 lb | $106.62
+    | All sessions | 7 | 34.6 | 211.5 lb | $261.21
+keep together:
+  heading 17pt: How this month compares
+  table 14pt, head True:
+    |  | Mailings | Weight | Postage
+    | November 2026 | 242 | 1,480.6 lb | $1,828.49
+    | October 2026 | 371 | 2,650.0 lb | $3,098.75
+    | Change | -129 | -1,169.4 lb | -$1,270.26
+    | Year so far | 3,510 | 27,950.3 lb | $31,350.10
+  note 12pt: Year so far: January 1 to November 30, 2026, with 76 shipping sessions.
+keep together:
+  heading 17pt: Texas state prisons (TDCJ): total
+  table 14pt, head False:
+    | Mailings (boxes and individual packages) | 148
+    | Weight | 1,170.7 lb
+    | Postage | $1,290.54
+    | Postage per pound | $1.10
+  explain 13pt: Individual packages: one package mailed to one person. Boxes: one box mailed to a unit, holding several people's packages.
+  table 14pt, head True:
+    |  | Individual packages | Boxes
+    | Mailings | 58 | 90
+    | People's packages | 58 | 447
+    | Weight | 150.5 lb | 1,020.2 lb
+    | Average weight each | 2.6 lb | 11.3 lb
+    | Postage | $303.10 | $987.44
+    | Average postage each | $5.23 | $10.97
+    | Postage per person's package | $5.23 | $2.03 *
+    | Postage per pound | $2.01 | $0.97
+  note 12pt: * Over the 86 boxes with requests matched to them, of 90.
+keep together:
+  heading 17pt: Other facilities
+  table 14pt, head True:
+    |  | Mailings | Weight | Postage | Per pound
+    | Federal prisons | 12 | 35.0 lb | $65.12 | $1.86
+    | County jails | 33 | 128.4 lb | $201.90 | $1.57
+    | ICE detention centers | 40 | 117.9 lb | $219.60 | $1.86
+    | Everywhere else | 9 | 28.6 lb | $51.33 | $1.79
+  note 12pt: Everywhere else is mostly other states' prisons.
+keep together:
+  heading 17pt: Returns
+  explain 13pt: Mailings the post office sent back to us this month, whenever we mailed them.
+  table 14pt, head False:
+    | Mailings returned | 21
+    | Weight | 101.3 lb
+    | Postage we had paid on them | $143.90
+  Spacer
+  table 14pt, head True:
+    | Facilities with the most returns | Returned
+    | Example County Correctional Complex | 9
+    | Sample County Jail | 4
+    | Example ICE Processing Center | 2
+keep together:
+  heading 17pt: About these figures
+  note 12pt: Mailings are the postage labels the post office scanned and whose postage was not refunded, counted in the month they were bought. Weights and postage are as printed on the labels.
+  note 12pt: A shipping session is a day with at least one mailing; a large session is one at which TDCJ boxes were mailed.
+  note 12pt: Not counted: 3 unused labels refunded ($22.15).
