@@ -1343,7 +1343,7 @@ def test_restore_installs_the_copy_it_checked(tmp_path):
         '  step docker "$@" || return 1\n'
         '  if [ "$1" = ps ]; then printf \'%s\' "${CONTAINERS:-}"; fi\n'
         '  if [ "$*" = "compose stop ibp-backend" ]; then\n'
-        '    printf \'another backup\\n\' > "$HOME/restore/data.db"\n'
+        "    printf 'another backup\\n' > \"$HOME/restore/data.db\"\n"
         "  fi\n"
         "}\n"
     )
