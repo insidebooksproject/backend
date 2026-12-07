@@ -27,6 +27,7 @@ import httpx
 from pydantic import BaseModel
 
 from .base import config
+from .scrub import scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -300,8 +301,15 @@ PROVIDERS: dict[str, Provider] = {
 
 
 def redact(message: str) -> str:
-    """Hide API keys that httpx puts in error messages via the URL."""
-    return re.sub(r"key=[^&\s]+", "key=***", message)
+    """Hide the secrets httpx puts in error messages via a URL.
+
+    Our own ``key=`` in a request URL, and whatever a redirect's
+    ``Location`` carries (``token=``, a session): the same patterns the
+    error log's intake and digest use (``ibp/scrub.py``). Each value stops
+    at a quote, so httpx's ``'...'`` around a URL stays paired and the
+    digest's fingerprint still replaces the URL as quoted text.
+    """
+    return scrub_secrets(message)
 
 
 def describe_error(error: BaseException) -> str:

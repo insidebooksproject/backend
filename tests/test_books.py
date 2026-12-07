@@ -115,7 +115,7 @@ def test_fetch_candidates_skips_failures(monkeypatch):
         (httpx.ConnectError("down"), "ConnectError: down"),
         (
             httpx.ConnectError("down at https://x/?key=secret&q=1"),
-            "ConnectError: down at https://x/?key=***&q=1",
+            "ConnectError: down at https://x/?key=<secret>&q=1",
         ),
         (ValueError("bad JSON"), "ValueError: bad JSON"),
     ],
@@ -142,6 +142,45 @@ def test_fetch_candidates_logs_timeout_reason(monkeypatch, caplog):
     assert record.getMessage() == (
         f"openlibrary lookup of {HOBBIT} failed: ReadTimeout"
     )
+
+
+def redirect_error(location):
+    """The error httpx raises for a Google Books redirect to ``location``."""
+    request = httpx.Request(
+        "GET",
+        "https://www.googleapis.com/books/v1/volumes",
+        params={"q": f"isbn:{HOBBIT}", "key": "secret-key"},
+    )
+    response = httpx.Response(302, headers={"Location": location}, request=request)
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        response.raise_for_status()
+    return caught.value
+
+
+def test_fetch_candidates_logs_redirect_without_secrets(monkeypatch, caplog):
+    """A provider's failure is logged with its class and its text, the API
+    key and a redirect's token hidden; the quotes around each URL stay
+    paired, so the digest groups redirects to different places as one."""
+    messages = []
+    for location in ("https://x/s1/a?token=t0k1", "https://x/s2/b?token=t0k2"):
+
+        async def redirected(_client, _isbn, location=location):
+            raise redirect_error(location)
+
+        monkeypatch.setattr(books.logger, "disabled", False)
+        monkeypatch.setattr(books, "PROVIDERS", {"google": redirected})
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=books.logger.name):
+            assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
+        [record] = caplog.records
+        messages.append(record.getMessage())
+    for message in messages:
+        assert message.startswith(
+            f"google lookup of {HOBBIT} failed: HTTPStatusError: Redirect response"
+        )
+        assert "secret-key" not in message and "t0k" not in message
+        assert f"&key=<secret>'" in message and "?token=<secret>'" in message
+    assert [m.replace("s1/a", "s2/b") for m in messages[:1]] == messages[1:]
 
 
 CANDIDATES = {

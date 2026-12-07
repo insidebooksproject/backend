@@ -346,7 +346,7 @@ def test_fetch_search_candidates_provider_error(monkeypatch, caplog):
     """Any provider failing is None (the key is redacted from the log)."""
 
     async def broken(_client, _title, _author):
-        raise httpx.ConnectError("down at https://x/?key=secret")
+        raise httpx.ConnectError("down at https://x/?key=hunter2")
 
     async def found(_client, _title, _author):
         return [Candidate(title="One")]
@@ -357,8 +357,8 @@ def test_fetch_search_candidates_provider_error(monkeypatch, caplog):
     monkeypatch.setattr(book_search.logger, "disabled", False)
     monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"a": found, "b": broken})
     assert asyncio.run(book_search.fetch_search_candidates("t", "a")) is None
-    assert "secret" not in caplog.text
-    assert "b title search failed: ConnectError: down at https://x/?key=***" in (
+    assert "hunter2" not in caplog.text
+    assert "b title search failed: ConnectError: down at https://x/?key=<secret>" in (
         caplog.text
     )
 
