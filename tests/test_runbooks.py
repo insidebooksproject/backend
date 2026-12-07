@@ -1,5 +1,6 @@
 """The runbooks' shell blocks (deploy/pi/README.md, scripts/shipment-sync/
-README.md), run in a sandbox with stand-in commands.
+README.md, and the restore block of scripts/backup/README.md), run in a
+sandbox with stand-in commands.
 
 Each block must stop at its first failed step, an action or a status query,
 with a non-zero status; run again after such a failure it must end as a
@@ -206,7 +207,11 @@ def run_block(
 
 def unique(text: str, root: Path) -> str:
     """``text`` with per-attempt names and the sandbox path made generic."""
-    text = re.sub(r"(data|before-rollback)-\d+-\d+", r"\1-UNIQUE", text)
+    text = re.sub(
+        r"(data|before-rollback|before-restore|failed-restore)-\d+-\d+",
+        r"\1-UNIQUE",
+        text,
+    )
     text = re.sub(r"(before-[^/\s]+?)-\d{4}-\d\d-\d\d_\d{6}", r"\1-UNIQUE", text)
     return text.replace(str(root), "")
 
@@ -219,7 +224,11 @@ def state(root: Path) -> dict[str, str]:
         relative = str(path.relative_to(root))
         # The pinned backups: one per attempt that got that far.
         pinned = "backups/ibp-pinned/" in relative
-        if path.is_file() and "before-rollback-" not in relative and not pinned:
+        aside = any(
+            name in relative
+            for name in ("before-rollback-", "before-restore-", "failed-restore-")
+        )
+        if path.is_file() and not aside and not pinned:
             found[unique(relative, root)] = unique(path.read_text(), root)
     return found
 
@@ -229,6 +238,7 @@ def kept(root: Path) -> dict[str, str]:
     each moved-aside database directory."""
     files = list((root / "srv" / "ibp").glob(".env.pre-*"))
     files += list((root / "srv" / "ibp" / "data").glob("before-rollback-*/*"))
+    files += list((root / "srv" / "ibp" / "data").glob("before-restore-*/*"))
     return {str(path.relative_to(root)): path.read_text() for path in files}
 
 
@@ -926,3 +936,241 @@ def test_runbook_waits_for_activating_runs_and_installs_the_wrapper_first(readme
     positions = [text.find(step, start) for step in steps]
     assert -1 not in positions, dict(zip(steps, positions))
     assert positions == sorted(positions)
+
+
+BACKUP_README = "scripts/backup/README.md"
+RESTORE_MARKER = Path("srv/ibp/data/.restore-in-progress")
+STOP_TIMERS = "systemctl stop ibp-shipment-sync.timer ibp-backup.timer"
+START_TIMERS = "systemctl start ibp-shipment-sync.timer ibp-backup.timer"
+RESTORE_HEALTH = "curl -fs localhost/api/health"
+RM_TIMERS = "rm -f .timers-before-restore"
+# Both timers running, so the restore records them and starts them again.
+TIMERS_ACTIVE = {"TIMER_STATE": "active"}
+
+
+def restore_block() -> str:
+    """The restore block of scripts/backup/README.md."""
+    (block,) = [b for b in code_blocks(BACKUP_README) if "before-restore-" in b]
+    return block
+
+
+def restore_sandbox(tmp_path: Path, name: str) -> Path:
+    """A sandbox with a fetched and checked backup in ~/restore."""
+    root = sandbox(tmp_path / name)
+    (root / "home" / "restore").mkdir()
+    (root / "home" / "restore" / "data.db").write_text("restored database\n")
+    return root
+
+
+def run_restore(root: Path, fail_at: int = 0, env: Optional[dict] = None) -> Result:
+    """The restore block run in ``root``, both timers running."""
+    return run_block(root, restore_block(), fail_at, {**TIMERS_ACTIVE, **(env or {})})
+
+
+def live_database_dirs(root: Path) -> list[Path]:
+    """The directories holding the live database (as the sandbox made it)."""
+    data = root / "srv" / "ibp" / "data"
+    return [
+        path.parent
+        for path in data.glob("*/data.db")
+        if path.read_text() == "live database\n"
+    ]
+
+
+def test_restore_block_is_valid_shell():
+    """The restore block parses."""
+    result = subprocess.run(
+        ["bash", "-n"],
+        input=restore_block(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_restore_swaps_the_database_and_starts_the_timers_once_healthy(tmp_path):
+    """Timers stopped, runs drained, the lock held and the backend stopped
+    before the live database moves; the timers start again only after the
+    backend answers on the restored one."""
+    root = restore_sandbox(tmp_path, "run")
+    result = run_restore(root)
+    assert result.status == 0, result.output
+    order = [
+        STOP_TIMERS,
+        "docker ps -q --filter label=com.docker.compose.oneoff=True "
+        "--filter label=com.docker.compose.service=ibp-backend",
+        "flock -n 9",
+        "docker compose stop ibp-backend",
+        "mv data/data.db data/before-restore-UNIQUE/data.db",
+        "mv data/data.db-wal data/before-restore-UNIQUE/data.db-wal",
+        "install -m 0644 /home/restore/data.db data/data.db",
+        "docker compose start",
+        RESTORE_HEALTH,
+        START_TIMERS,
+    ]
+    positions = [result.steps.index(step) for step in order]
+    assert positions == sorted(positions)
+    srv = root / "srv" / "ibp"
+    assert (srv / "data" / "data.db").read_text() == "restored database\n"
+    assert not (srv / "data" / "data.db-wal").exists()
+    (live,) = live_database_dirs(root)
+    assert (live / "data.db-wal").read_text() == "live wal\n"
+    assert not (root / RESTORE_MARKER).exists()
+    assert not (srv / ".timers-before-restore").exists()
+    assert f"RESTORED; the live database it replaced is in {live}" in result.output
+
+
+def test_restore_starts_only_the_timers_that_were_running(tmp_path):
+    """Timers that were stopped before the restore stay stopped."""
+    result = run_restore(restore_sandbox(tmp_path, "run"), env={"TIMER_STATE": "x"})
+    assert result.status == 0, result.output
+    assert not [s for s in result.steps if s.startswith("systemctl start")]
+
+
+@pytest.mark.parametrize("backup", ["missing", "empty", "not ok", ""])
+def test_restore_checks_the_backup_before_stopping_anything(tmp_path, backup):
+    """No backup in ~/restore, or one failing its integrity check, stops the
+    block before a timer or the backend is touched."""
+    root = restore_sandbox(tmp_path, "run")
+    restored = root / "home" / "restore" / "data.db"
+    env = {}
+    if backup == "missing":
+        restored.unlink()
+    elif backup == "empty":
+        restored.write_text("")
+    else:
+        env["SQLITE_OUT"] = backup
+    result = run_restore(root, env=env)
+    assert result.status != 0
+    assert "NOT RESTORED" in result.output and "nothing was changed" in result.output
+    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
+    assert (root / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
+
+
+def test_restore_refuses_to_run_as_another_user(tmp_path):
+    """Run as root (whose home has another lock), it changes nothing."""
+    root = restore_sandbox(tmp_path, "run")
+    result = run_block(root, "id() { echo 0; }\n" + restore_block(), env=TIMERS_ACTIVE)
+    assert result.status != 0
+    assert "run this block as the owner of" in result.output
+    assert result.steps == ["cd /srv/ibp"]
+
+
+def test_restore_stops_at_its_first_failed_step(tmp_path):
+    """Failing any step stops the block there with a non-zero status. Before
+    the live database is moved, it starts the backend and the recorded
+    timers again; once it is moved, it starts nothing and says where the
+    live database is."""
+    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
+    stopped = clean.index(STOP_TIMERS) + 1
+    for fail_at in range(1, len(clean) + 1):
+        if clean[fail_at - 1].startswith("curl -fs -o /dev/null"):
+            continue  # the health wait's probe: a failure is retried
+        root = restore_sandbox(tmp_path, f"fail{fail_at}")
+        failed = run_restore(root, fail_at)
+        assert failed.status != 0, (fail_at, failed.output)
+        assert failed.steps[:fail_at] == clean[:fail_at], (fail_at, failed.output)
+        after = failed.steps[fail_at:]
+        assert not [s for s in after if s.split()[0] in {"mv", "install", "mkdir"}]
+        live = root / "srv" / "ibp" / "data" / "data.db"
+        if live_database_dirs(root) or not live.exists():
+            assert after == [], (fail_at, after)
+            if "RESTORED;" not in failed.output:  # not only the timers failed
+                assert "NOT RESTORED: the live database is in" in failed.output
+        elif fail_at >= stopped:
+            assert after == ["docker compose start", START_TIMERS, RM_TIMERS], (
+                fail_at,
+                after,
+            )
+            assert "NOT RESTORED: nothing was changed" in failed.output
+        else:
+            assert after == [], (fail_at, after)
+
+
+def test_restore_run_again_after_a_failure_ends_as_a_clean_run(tmp_path):
+    """Failing at any step and running the block again ends in the state a
+    clean run leaves, with the live database whole (data.db and its -wal)
+    in one directory, never overwritten, and named at the end."""
+    clean = restore_sandbox(tmp_path, "clean")
+    steps = run_restore(clean).steps
+    for fail_at in range(1, len(steps) + 1):
+        root = restore_sandbox(tmp_path, f"retry{fail_at}")
+        first = run_restore(root, fail_at)
+        kept_before = kept(root)
+        again = run_restore(root)
+        assert again.status == 0, (fail_at, again.output)
+        assert state(root) == state(clean), fail_at
+        kept_after = kept(root)
+        assert {path: kept_after.get(path) for path in kept_before} == kept_before
+        (live,) = live_database_dirs(root)
+        assert (live / "data.db-wal").read_text() == "live wal\n", fail_at
+        assert not (root / "srv" / "ibp" / "data" / "data.db-wal").exists()
+        if "RESTORED;" not in first.output:  # not only the timers failed
+            assert f"the live database it replaced is in {live}" in again.output
+
+
+def test_restore_never_starts_the_backend_once_an_attempt_moved_the_database(
+    tmp_path,
+):
+    """The reported case: an attempt stops after moving data.db but not its
+    -wal, and the next stops before moving anything (a sync holds the lock):
+    the backend must not start on a data/ without the live database."""
+    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
+    root = restore_sandbox(tmp_path, "run")
+    wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
+    assert run_restore(root, wal).status != 0
+    again = run_restore(root, clean.index("flock -n 9") + 1)
+    assert again.status != 0
+    assert "docker compose start" not in again.steps
+    assert not [s for s in again.steps if s.startswith("systemctl start")]
+    assert "NOT RESTORED: the live database is in" in again.output
+    assert run_restore(root).status == 0
+    (live,) = live_database_dirs(root)
+    assert (live / "data.db-wal").read_text() == "live wal\n"
+
+
+def test_restore_puts_the_live_database_back_by_restoring_it(tmp_path):
+    """The backend doesn't come up on the restored database: with a copy of
+    the live one in ~/restore, a re-run swaps it in, keeps the restored copy
+    in a directory of its own, and names the live database's directory."""
+    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
+    root = restore_sandbox(tmp_path, "run")
+    assert run_restore(root, len(clean) - 2).status != 0  # the last health check
+    assert (root / RESTORE_MARKER).exists()
+    (root / "home" / "restore" / "data.db").write_text("live copy\n")
+    again = run_restore(root)
+    assert again.status == 0, again.output
+    data = root / "srv" / "ibp" / "data"
+    assert (data / "data.db").read_text() == "live copy\n"
+    (failed,) = data.glob("failed-restore-*")
+    assert (failed / "data.db").read_text() == "restored database\n"
+    (live,) = live_database_dirs(root)
+    assert f"the live database it replaced is in {live}" in again.output
+
+
+def test_restore_holds_the_sync_lock_through_the_swap(tmp_path):
+    """A stand-in sync trying the run lock while the database is swapped and
+    the backend starts is refused; a sync holding it stops the block before
+    anything moves, and the backend and timers are started again."""
+    for probe in ("mv data/data.db", "install -m 0644", "docker compose start"):
+        name = probe.replace(" ", "_")
+        result = run_restore(restore_sandbox(tmp_path, name), env={"PROBE": probe})
+        assert result.status == 0, result.output
+        tries = (tmp_path / name / "probe").read_text().split()
+        assert tries and set(tries) == {"refused"}, probe
+    held = restore_sandbox(tmp_path, "held")
+    (held / "home" / LOCK).parent.mkdir(parents=True)
+    locker = subprocess.Popen(  # pylint: disable=consider-using-with
+        ["flock", str(held / "home" / LOCK), "sleep", "5"]
+    )
+    try:
+        subprocess.run(["sleep", "0.2"], check=True)
+        result = run_restore(held)
+    finally:
+        locker.kill()
+        locker.wait()
+    assert result.status != 0
+    assert "a shipment sync holds its run lock" in result.output
+    assert result.steps[-3:] == ["docker compose start", START_TIMERS, RM_TIMERS]
+    assert (held / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
