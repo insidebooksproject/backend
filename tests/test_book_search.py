@@ -352,9 +352,31 @@ def test_fetch_search_candidates_provider_error(monkeypatch, caplog):
         return [Candidate(title="One")]
 
     monkeypatch.undo()
+    # Alembic's fileConfig (run by the migration tests) disables loggers that
+    # already exist, this one among them.
+    monkeypatch.setattr(book_search.logger, "disabled", False)
     monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"a": found, "b": broken})
     assert asyncio.run(book_search.fetch_search_candidates("t", "a")) is None
-    assert "secret" not in caplog.text and "key=***" in caplog.text
+    assert "secret" not in caplog.text
+    assert "b title search failed: ConnectError: down at https://x/?key=***" in (
+        caplog.text
+    )
+
+
+def test_fetch_search_candidates_logs_timeout_reason(monkeypatch, caplog):
+    """A timeout, whose text is empty, is still logged with a reason."""
+
+    async def slow(_client, _title, _author):
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(book_search.logger, "disabled", False)
+    monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"google": slow})
+    with caplog.at_level("WARNING", logger=book_search.logger.name):
+        assert asyncio.run(book_search.fetch_search_candidates("t", "a")) is None
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert record.getMessage() == "google title search failed: ReadTimeout"
 
 
 # --- Guard ---------------------------------------------------------------------

@@ -107,6 +107,43 @@ def test_fetch_candidates_skips_failures(monkeypatch):
     assert list(candidates) == ["b", "d"]
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # httpx's timeouts have no text: the class name is the reason.
+        (httpx.ReadTimeout(""), "ReadTimeout"),
+        (httpx.ConnectError("down"), "ConnectError: down"),
+        (
+            httpx.ConnectError("down at https://x/?key=secret&q=1"),
+            "ConnectError: down at https://x/?key=***&q=1",
+        ),
+        (ValueError("bad JSON"), "ValueError: bad JSON"),
+    ],
+)
+def test_describe_error(error, expected):
+    """A provider failure is its class name, then its text with keys hidden."""
+    assert books.describe_error(error) == expected
+
+
+def test_fetch_candidates_logs_timeout_reason(monkeypatch, caplog):
+    """A timeout, whose text is empty, is still logged with a reason."""
+
+    async def slow(_client, _isbn):
+        raise httpx.ReadTimeout("")
+
+    # Alembic's fileConfig (run by the migration tests) disables loggers that
+    # already exist, this one among them.
+    monkeypatch.setattr(books.logger, "disabled", False)
+    monkeypatch.setattr(books, "PROVIDERS", {"openlibrary": slow})
+    with caplog.at_level("WARNING", logger=books.logger.name):
+        assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert record.getMessage() == (
+        f"openlibrary lookup of {HOBBIT} failed: ReadTimeout"
+    )
+
+
 CANDIDATES = {
     "isbndb": books.Candidate(title="The Hobbit (Paperback)", author="Tolkien, J.R.R."),
     "google": books.Candidate(title="The Hobbit", author="J. R. R. Tolkien"),

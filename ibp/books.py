@@ -304,6 +304,16 @@ def redact(message: str) -> str:
     return re.sub(r"key=[^&\s]+", "key=***", message)
 
 
+def describe_error(error: BaseException) -> str:
+    """A provider failure for the log: its class name, then its redacted text.
+
+    httpx's timeouts (``ReadTimeout``, ``ConnectTimeout``) have no text at
+    all, so the class name is often the only reason the log can give.
+    """
+    text = redact(str(error))
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
 async def fetch_candidates(isbn: str) -> dict[str, Candidate]:
     """Ask every provider at once; return the ones that know the ISBN."""
     timeout = config.getfloat("books", "timeout", fallback=DEFAULT_TIMEOUT)
@@ -316,7 +326,7 @@ async def fetch_candidates(isbn: str) -> dict[str, Candidate]:
                 return await provider(client, isbn)
             except (httpx.HTTPError, ValueError, ET.ParseError) as error:
                 logger.warning(
-                    "%s lookup of %s failed: %s", name, isbn, redact(str(error))
+                    "%s lookup of %s failed: %s", name, isbn, describe_error(error)
                 )
                 return None
 
