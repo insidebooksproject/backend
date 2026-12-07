@@ -27,7 +27,7 @@ import httpx
 from pydantic import BaseModel
 
 from .base import config
-from .scrub import scrub_secrets
+from .scrub import SECRET, scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -300,16 +300,28 @@ PROVIDERS: dict[str, Provider] = {
 }
 
 
+# A URL query parameter whose name says it is a credential (the key words of
+# ``ibp/scrub.py``'s SECRET_PAIR). Its value runs to the next parameter, a
+# fragment, a space or a quote: a comma or ``;`` is part of a query value
+# (``key=public-id,private-part``), where free text would end it.
+QUERY_SECRET = re.compile(
+    r"(?P<name>[?&][\w.%-]*(?:key|token|secret|password|passwd|pwd|signature|sig"
+    r"|auth|authorization|session|cookie|credentials?)s?=)[^&#\s'\"]+",
+    re.I,
+)
+
+
 def redact(message: str) -> str:
     """Hide the secrets httpx puts in error messages via a URL.
 
     Our own ``key=`` in a request URL, and whatever a redirect's
-    ``Location`` carries (``token=``, a session): the same patterns the
-    error log's intake and digest use (``ibp/scrub.py``). Each value stops
-    at a quote, so httpx's ``'...'`` around a URL stays paired and the
-    digest's fingerprint still replaces the URL as quoted text.
+    ``Location`` carries (``token=``, a session), whole to the next ``&``:
+    then the same patterns the error log's intake and digest use
+    (``ibp/scrub.py``). Each value stops at a quote, so httpx's ``'...'``
+    around a URL stays paired and the digest's fingerprint still replaces
+    the URL as quoted text.
     """
-    return scrub_secrets(message)
+    return scrub_secrets(QUERY_SECRET.sub(lambda m: m["name"] + SECRET, message))
 
 
 def describe_error(error: BaseException) -> str:

@@ -119,6 +119,14 @@ def test_fetch_candidates_skips_failures(monkeypatch):
             "ConnectError: down at https://x/?key=<secret>&q=1",
         ),
         (ValueError("bad JSON"), "ValueError: bad JSON"),
+        (
+            httpx.ConnectError("at 'https://x/?q=a,b&api_key=p1,p2;p3#top'"),
+            "ConnectError: at 'https://x/?q=a,b&api_key=<secret>#top'",
+        ),
+        (
+            httpx.ConnectError("at https://x/?q=1&access_token=a,b c"),
+            "ConnectError: at https://x/?q=1&access_token=<secret> c",
+        ),
     ],
 )
 def test_describe_error(error, expected):
@@ -182,6 +190,23 @@ def test_fetch_candidates_logs_redirect_without_secrets(monkeypatch, caplog):
         assert "secret-key" not in message and "t0k" not in message
         assert "&key=<secret>'" in message and "?token=<secret>'" in message
     assert [m.replace("s1/a", "s2/b") for m in messages[:1]] == messages[1:]
+
+
+def test_fetch_candidates_hides_a_redirect_credential_whole(monkeypatch, caplog):
+    """A credential in a redirect's query is hidden to the next ``&``, a
+    comma in it included (it is part of a query value, not a separator)."""
+
+    async def redirected(_client, _isbn):
+        raise redirect_error("https://example.invalid/?key=public-id,private-part&a=1")
+
+    monkeypatch.setattr(books.logger, "disabled", False)
+    monkeypatch.setattr(books, "PROVIDERS", {"google": redirected})
+    with caplog.at_level("WARNING", logger=books.logger.name):
+        assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
+    [record] = caplog.records
+    message = record.getMessage()
+    assert "public-id" not in message and "private-part" not in message
+    assert "'https://example.invalid/?key=<secret>&a=1'" in message
 
 
 @pytest.mark.parametrize(
