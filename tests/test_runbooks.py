@@ -1539,7 +1539,29 @@ def test_copy_back_needs_the_restore_marker(tmp_path):
     root = restore_sandbox(tmp_path, "run")
     result = run_block(root, copy_back_block())
     assert result.status != 0 and "NOT COPIED" in result.output
-    assert result.steps == ["cd /srv/ibp"]
+    assert result.steps[-1] == "flock -n 9"
+    assert (root / "home" / "restore" / "data.db").read_text() == "restored database\n"
+
+
+def test_copy_back_reads_the_marker_only_under_the_lock(tmp_path):
+    """The reported case: a restore run again finishes, removing its marker,
+    while the copy-back waits to take the lock. Reading the marker only once
+    it holds the lock, the copy-back sees no restore stopped part-way and
+    copies nothing, so the next restore can't undo the finished one."""
+    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
+    root = restore_sandbox(tmp_path, "run")
+    wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
+    assert run_restore(root, wal).status != 0
+    # The retry finishes just before the copy-back gets the lock.
+    meanwhile = (
+        "flock() { command rm -f /srv/ibp/data/.restore-in-progress; "
+        'step flock "$@" && command flock "$@"; }\n'
+    )
+    result = run_block(root, meanwhile + copy_back_block())
+    assert result.status != 0
+    assert "NOT COPIED: data/.restore-in-progress names no directory" in result.output
+    assert not [s for s in result.steps if s.startswith(("mv", "rm", "sqlite3"))]
+    assert (root / "home" / "restore" / "data.db").read_text() == "restored database\n"
 
 
 def test_restored_copy_stays_with_its_wal_across_interrupted_retries(tmp_path):

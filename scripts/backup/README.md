@@ -291,14 +291,16 @@ nothing changed while a restore runs.
       set -Eeuo pipefail
       trap 'echo "NOT COPIED: the step above failed; ~/restore/data.db is not the live database" >&2' ERR
       cd /srv/ibp
-      live=""
-      if [ -s data/.restore-in-progress ]; then read -r live < data/.restore-in-progress; fi
-      [ -n "$live" ] && [ -e "$live/data.db" ] || { echo "NOT COPIED: data/.restore-in-progress names no directory holding the live data.db; nothing was changed" >&2; exit 1; }
       # The sync's run lock, as the restore block takes it: no restore may
-      # be moving these same files while this block does.
+      # be moving these same files while this block does. The marker is
+      # read only once it is held: a restore that finished meanwhile has
+      # removed it, and its live database is no longer the one to put back.
       mkdir -p ~/.local/state/ibp-shipment-sync
       exec 9>>~/.local/state/ibp-shipment-sync/run.lock
       flock -n 9 || { echo "NOT COPIED: a restore, a rollback, an upgrade, a sync or a shipping digest holds the sync's run lock; nothing was changed; wait for it to finish and run this block again" >&2; exit 1; }
+      live=""
+      if [ -s data/.restore-in-progress ]; then read -r live < data/.restore-in-progress; fi
+      [ -n "$live" ] && [ -e "$live/data.db" ] || { echo "NOT COPIED: data/.restore-in-progress names no directory holding the live data.db (no restore is stopped part-way); nothing was changed" >&2; exit 1; }
       if [ ! -e data/data.db ]; then
         for file in -journal -wal -shm; do
           if [ -e "data/data.db$file" ]; then
