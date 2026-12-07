@@ -94,7 +94,7 @@ that open the database: the shipment sync (daily 07:30, which also
 migrates it on start) and this backup (Mon & Fri 13:00). The block
 disables and stops both (`disable --now`: both are `Persistent=true`, so a
 timer only stopped would start a missed run as soon as the Pi boots, were
-it to reboot part-way), and waits for a run in progress, so no job opens
+it to reboot part-way), and waits for a run in progress or queued, so no job opens
 the database while it is swapped: the label refund job and the error
 digest never open it. Close any `sqlite3` shell you have open on it, and
 don't run `ibp-backup` by hand meanwhile. The live database is kept, with
@@ -108,7 +108,11 @@ The block records each timer's state (enabled, running) once, in
 once the backend answers on the restored database and the lock is free (a
 sync run missed meanwhile then runs). If it stops before the
 live database was moved, it starts the backend and puts the timers back on
-the live database. Once the live database is moved, the marker
+the live database (unless `data/` has no `data.db`, on a new server say:
+then it starts neither, so the backend can't create an empty database for
+the backup timer to save). It stops with nothing changed if a rollback
+stopped part-way (`data/.rollback-in-progress` is there): finish that
+first, so the live database's files stay together. Once the live database is moved, the marker
 `data/.restore-in-progress` names its directory until a run ends restored:
 a block that stops then leaves the timers disabled, never starts the
 backend on what is left in `data/`, and says where the live database is.
@@ -131,6 +135,7 @@ for its own.
       # Checked before anything is stopped: who runs the block, and the
       # backup it swaps in.
       [ "$(id -u)" = "$(stat -c %u data)" ] || { echo "NOT RESTORED: run this block as the owner of /srv/ibp/data (jstarr), not as root; nothing was changed" >&2; exit 1; }
+      [ ! -e data/.rollback-in-progress ] || { echo "NOT RESTORED: data/.rollback-in-progress is there, so a rollback stopped part-way and data/ may not hold the live database; finish it (run the rollback block again) first; nothing was changed" >&2; exit 1; }
       restored=~/restore/data.db
       [ -s "$restored" ] || { echo "NOT RESTORED: $restored is missing or empty; fetch and check the backup first; nothing was changed" >&2; exit 1; }
       check=$(sqlite3 "$restored" 'PRAGMA integrity_check;') || check="failed"
@@ -154,6 +159,12 @@ for its own.
         if [ -s "$marker" ]; then read -r live < "$marker"; fi
         if [ "$status" -ne 0 ] && [ -n "$live" ] && [ -e "$live/data.db" ]; then
           echo "NOT RESTORED: the live database is in /srv/ibp/$live (keep it); the backend may be down and the timers stay disabled; see docker compose logs --tail 50 ibp-backend, fix the failed step and run this block again, or put the live database back (see the README)" >&2
+          return 0
+        fi
+        if [ "$status" -ne 0 ] && [ ! -e data/data.db ]; then
+          # No database to start on: the backend would create an empty one,
+          # and the backup timer back it up.
+          echo "NOT RESTORED: data/ has no data.db, so the backend isn't started and the timers aren't put back; fix the failed step and run this block again" >&2
           return 0
         fi
         if [ "$status" -ne 0 ]; then
@@ -193,8 +204,11 @@ for its own.
           state=$(systemctl show -p ActiveState --value "$service")
           case "$state" in active | activating | deactivating | reloading) busy=yes ;; esac
         done
+        # A run the timer queued that hasn't started yet (waiting for the
+        # network, say) is still "inactive": it shows only as a job.
+        queued=$(systemctl list-jobs --no-legend ibp-shipment-sync.service ibp-backup.service)
         running=$(docker ps -q --filter label=com.docker.compose.oneoff=True --filter label=com.docker.compose.service=ibp-backend)
-        if [ "$busy" = no ] && [ -z "$running" ]; then break; fi
+        if [ "$busy" = no ] && [ -z "$queued" ] && [ -z "$running" ]; then break; fi
         sleep 5
       done
       docker compose stop ibp-backend

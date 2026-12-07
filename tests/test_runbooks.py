@@ -82,6 +82,7 @@ systemctl() {
   if [ "$*" = "start ibp-backup.service" ]; then
     printf 'backup\n' > "$HOME/backups/ibp/data-upgrade.db.zst"
   fi
+  if [ "$1" = list-jobs ]; then printf '%s' "${JOBS:-}"; fi
   if [ "$1" = show ]; then
     case "$*" in
       *UnitFileState*) echo "${TIMER_ENABLED:-enabled}" ;;
@@ -381,18 +382,41 @@ def test_rollback_checks_everything_before_moving_anything(tmp_path):
     assert (aside / ".env").read_text() == "IBP_TAG=v1.0.0\n"
 
 
-def test_rollback_run_again_keeps_the_first_kept_database(tmp_path):
-    """The reported case: a failure after the swap, then a re-run. The
-    first attempt's copy of the post-upgrade database is never replaced."""
+@pytest.mark.parametrize(
+    "step", ["docker compose up -d --wait", "systemctl enable ibp-backup.timer"]
+)
+def test_rollback_run_again_after_the_swap_only_finishes(tmp_path, step):
+    """The reported case: a failure after the swap (the old version may be
+    up and taking writes), then a re-run. It only starts the old version
+    and puts the backup timer back: it never installs the backup again
+    over those writes, and keeps the first kept database as it was."""
     root = sandbox(tmp_path)
     steps = run_block(root, rollback_block()).steps
     root = sandbox(tmp_path / "retry")
-    up = steps.index("docker compose up -d --wait") + 1
-    assert run_block(root, rollback_block(), up).status != 0
-    (first,) = (root / "srv" / "ibp" / "data").glob("before-rollback-*")
-    assert run_block(root, rollback_block()).status == 0
+    assert run_block(root, rollback_block(), steps.index(step) + 1).status != 0
+    data = root / "srv" / "ibp" / "data"
+    (first,) = data.glob("before-rollback-*")
+    (data / "data.db").write_text("written since the swap\n")
+    again = run_block(root, rollback_block())
+    assert again.status == 0, again.output
+    assert "Finishing: .env already names v0.9.0" in again.output
+    assert not [s for s in again.steps if s.startswith(("zstd", "install", "mv"))]
+    assert (data / "data.db").read_text() == "written since the swap\n"
+    assert list(data.glob("before-rollback-*")) == [first]
     assert (first / "data.db").read_text() == "live database\n"
-    assert len(list((root / "srv" / "ibp" / "data").glob("before-rollback-*"))) == 2
+    assert "systemctl enable ibp-backup.timer" in again.steps
+
+
+def test_rollback_with_env_already_old_and_no_records_changes_nothing(tmp_path):
+    """.env already naming the old tag with no timers recorded by a rollback
+    (the upgrade stopped before it switched): nothing to roll back."""
+    root = sandbox(tmp_path)
+    (root / "srv" / "ibp" / ".env").write_text("IBP_TAG=v0.9.0\n")
+    result = run_block(root, rollback_block())
+    assert result.status != 0
+    assert "so this block made no swap" in result.output
+    assert result.steps == ["cd /srv/ibp"]
+    assert (root / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
 
 
 def test_rollback_stopped_mid_swap_keeps_the_database_with_its_wal(tmp_path):
@@ -1560,11 +1584,12 @@ def test_quick_rollback_puts_back_env_and_configs_and_starts_the_old_version(tmp
     assert (srv / ".env").read_text() == "IBP_TAG=v0.9.0\n"
     assert (srv / "compose.yaml").read_text() == "old compose.yaml\n"
     assert (srv / "data" / "data.db").read_text() == "live database\n"
+    assert not list(srv.glob("*.restoring"))
     steps = result.steps
-    assert steps.index("cp -p compose.yaml.pre-X compose.yaml") < steps.index(
+    assert steps.index("mv compose.yaml.restoring compose.yaml") < steps.index(
         "docker compose up -d --wait"
     )
-    assert steps.index("cp -p .env.pre-X .env") < steps.index(
+    assert steps.index("mv .env.restoring .env") < steps.index(
         "docker compose up -d --wait"
     )
 
@@ -1590,3 +1615,114 @@ def test_quick_rollback_never_starts_the_backend_without_the_live_database(
     assert not [s for s in result.steps if s.startswith(("cp", "docker"))]
     assert (root / "srv" / "ibp" / ".env").read_text() == "IBP_TAG=v1.0.0\n"
     assert not (data / "data.db").exists()
+
+
+@pytest.mark.parametrize("step", ["cp -p .env.pre-X", "cp -p compose.yaml.pre-X"])
+def test_quick_rollback_never_leaves_a_config_cut_short(tmp_path, step):
+    """A copy that fails leaves every config as it was: the saved ones are
+    copied beside and renamed into place only once all are copied."""
+    clean = run_block(config_sandbox(tmp_path, "clean"), quick_rollback_block())
+    root = config_sandbox(tmp_path, "run")
+    at = next(n for n, s in enumerate(clean.steps) if s.startswith(step)) + 1
+    assert run_block(root, quick_rollback_block(), at).status != 0
+    srv = root / "srv" / "ibp"
+    assert (srv / ".env").read_text() == "IBP_TAG=v1.0.0\n"
+    assert (srv / "compose.yaml").read_text() == "new compose.yaml\n"
+
+
+def test_rollback_refuses_while_a_restore_stopped_part_way(tmp_path):
+    """The reported case: a restore stopped after moving data.db but not its
+    -wal, then a rollback. The rollback would move the -wal into a
+    directory of its own, away from its data.db: it stops, changing
+    nothing, until the restore is finished."""
+    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
+    root = restore_sandbox(tmp_path, "run")
+    wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
+    assert run_restore(root, wal).status != 0
+    result = run_block(root, rollback_block())
+    assert result.status != 0
+    assert "data/.restore-in-progress is there" in result.output
+    assert result.steps == ["cd /srv/ibp"]
+    data = root / "srv" / "ibp" / "data"
+    assert (data / "data.db-wal").read_text() == "live wal\n"
+    assert not list(data.glob("before-rollback-*"))
+
+
+def test_restore_refuses_while_a_rollback_stopped_part_way(tmp_path):
+    """The same the other way round: a rollback stopped after moving data.db
+    but not its -wal stops a restore before it changes anything."""
+    steps = run_block(sandbox(tmp_path / "clean"), rollback_block()).steps
+    root = restore_sandbox(tmp_path, "run")
+    wal = next(n for n, step in enumerate(steps) if "data.db-wal" in step) + 1
+    assert run_block(root, rollback_block(), wal).status != 0
+    result = run_restore(root)
+    assert result.status != 0
+    assert "data/.rollback-in-progress is there" in result.output
+    assert result.steps == ["cd /srv/ibp"]
+    data = root / "srv" / "ibp" / "data"
+    assert (data / "data.db-wal").read_text() == "live wal\n"
+    assert not list(data.glob("before-restore-*"))
+
+
+def test_restore_without_a_database_starts_nothing_if_it_fails(tmp_path):
+    """The reported case: data/ has no data.db (a new server) and the
+    install fails. The backend would create an empty database, which the
+    backup timer would save: the block starts neither, and run again it
+    restores."""
+    clean = restore_sandbox(tmp_path, "clean")
+    for name in ("data.db", "data.db-wal"):
+        (clean / "srv" / "ibp" / "data" / name).unlink()
+    steps = run_restore(clean).steps
+    root = restore_sandbox(tmp_path, "run")
+    for name in ("data.db", "data.db-wal"):
+        (root / "srv" / "ibp" / "data" / name).unlink()
+    at = next(n for n, s in enumerate(steps) if s.startswith("install")) + 1
+    result = run_restore(root, at)
+    assert result.status != 0
+    assert "data/ has no data.db" in result.output
+    after = result.steps[at:]
+    assert after == [], after
+    again = run_restore(root)
+    assert again.status == 0, again.output
+    data = root / "srv" / "ibp" / "data"
+    assert (data / "data.db").read_text() == "restored database\n"
+    assert ENABLE_TIMERS in again.steps and START_TIMERS in again.steps
+
+
+@pytest.mark.parametrize(
+    "block, sandbox_for, later",
+    [
+        pytest.param(rollback_block, sandbox, "compose down", id="rollback"),
+        pytest.param(
+            restore_block,
+            lambda path: restore_sandbox(path, "run"),
+            "compose stop",
+            id="restore",
+        ),
+    ],
+)
+def test_drain_waits_for_a_queued_run(tmp_path, block, sandbox_for, later):
+    """A run the timer queued but systemd hasn't started (still "inactive")
+    keeps the drain waiting, as a running one does."""
+    root = sandbox_for(tmp_path)
+    (tmp_path / "count").write_text("0\n")
+    (tmp_path / "log").write_text("")
+    result = subprocess.run(
+        ["timeout", "2", "bash", "-c", PRELUDE + script_for(block(), root)],
+        text=True,
+        capture_output=True,
+        check=False,
+        cwd=root,
+        env={
+            "HOME": str(root / "home"),
+            "PATH": "/usr/bin:/bin",
+            "COUNT": str(tmp_path / "count"),
+            "LOG": str(tmp_path / "log"),
+            "FAIL_AT": "0",
+            "JOBS": "42 ibp-backup.service start waiting",
+        },
+    )
+    assert result.returncode == 124  # still waiting when timed out
+    log = (tmp_path / "log").read_text()
+    assert "list-jobs" in log
+    assert later not in log
