@@ -498,14 +498,36 @@ def test_rollback_without_a_saved_tag_changes_nothing(tmp_path, missing):
 
 @pytest.mark.parametrize("output", ["", "not ok", "ok\nok", "*** in database main ***"])
 def test_rollback_needs_exactly_ok_from_the_integrity_check(tmp_path, output):
-    """Anything but exactly "ok" stops the rollback before the live database
-    is touched."""
+    """Anything but exactly "ok" stops the rollback before a timer or a
+    container is stopped, so the running version stays up."""
     root = sandbox(tmp_path)
     result = run_block(root, rollback_block(), env={"SQLITE_OUT": output})
     assert result.status != 0
     assert not [step for step in result.steps if step.split()[0] in {"mv", "install"}]
-    assert "NOT RESTORED: the backup failed its integrity check" in result.output
+    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
+    assert "NOT ROLLED BACK: the backup failed its integrity check" in result.output
     assert (root / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
+
+
+def test_rollback_checks_the_backup_before_stopping_anything(tmp_path):
+    """A backup that doesn't decompress stops the rollback with the running
+    version still up: no timer stopped, no container taken down."""
+    clean = run_block(sandbox(tmp_path / "clean"), rollback_block()).steps
+    root = sandbox(tmp_path / "failed")
+    zstd = next(n for n, step in enumerate(clean) if step.startswith("zstd")) + 1
+    result = run_block(root, rollback_block(), zstd)
+    assert result.status != 0
+    assert "NOT ROLLED BACK: the backup did not decompress" in result.output
+    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
+
+
+def test_rollback_refuses_to_run_as_another_user(tmp_path):
+    """Run as root (whose home has another lock), it changes nothing."""
+    root = sandbox(tmp_path)
+    result = run_block(root, "id() { echo 0; }\n" + rollback_block())
+    assert result.status != 0
+    assert "run this block as the owner of" in result.output
+    assert result.steps == ["cd /srv/ibp"]
 
 
 DRAINING = [
