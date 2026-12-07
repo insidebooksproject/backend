@@ -181,9 +181,14 @@ def script_for(block: str, root: Path) -> str:
 
 
 def run_block(
-    root: Path, block: str, fail_at: int = 0, env: Optional[dict] = None
+    root: Path,
+    block: str,
+    fail_at: int = 0,
+    env: Optional[dict] = None,
+    cwd: Optional[Path] = None,
 ) -> Result:
-    """Run ``block`` in sandbox ``root``, failing step ``fail_at`` (0: none)."""
+    """Run ``block`` in sandbox ``root``, failing step ``fail_at`` (0: none),
+    from ``cwd`` (default: the checkout's wrapper directory)."""
     count, log = root.parent / "count", root.parent / "log"
     count.write_text("0\n")
     log.write_text("")
@@ -195,7 +200,7 @@ def run_block(
         stdin=subprocess.DEVNULL,
         # Blocks without a cd of their own run from the wrapper's directory
         # of a checkout, as the install section says.
-        cwd=root / "checkout" / "scripts" / "shipment-sync",
+        cwd=cwd or root / "checkout" / "scripts" / "shipment-sync",
         env={
             "HOME": str(root / "home"),
             "PATH": "/usr/bin:/bin",
@@ -1291,6 +1296,21 @@ def test_a_failed_fetch_leaves_nothing_to_restore(tmp_path, step):
     refused = run_restore(root)
     assert refused.status != 0 and "is missing or empty" in refused.output
     assert (root / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
+
+
+def test_a_fetch_that_cannot_set_up_restore_deletes_nothing_where_it_runs(tmp_path):
+    """The reported case: ~/restore is a file, so it can't be made a
+    directory, and the fetch is run from /srv/ibp/data. The block stops
+    before its rm, and the live database is untouched."""
+    root = sandbox(tmp_path)
+    (root / "home" / "restore").write_text("not a directory\n")
+    data = root / "srv" / "ibp" / "data"
+    result = run_block(root, fetch_block(), cwd=data)
+    assert result.status != 0
+    assert "NOT FETCHED" in result.output
+    assert not [s for s in result.steps if s.startswith(("rm", "rclone", "zstd"))]
+    assert (data / "data.db").read_text() == "live database\n"
+    assert (data / "data.db-wal").read_text() == "live wal\n"
 
 
 def copy_back_block() -> str:

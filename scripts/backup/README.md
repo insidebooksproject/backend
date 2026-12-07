@@ -71,7 +71,10 @@ first failed step. For a backup on the Pi instead of Drive, replace the
       set -Eeuo pipefail
       trap 'echo "NOT FETCHED: the step above failed; ~/restore/data.db is not this backup" >&2' ERR
       backup=data-YYYY-MM-DD_HHMM.db.zst
-      mkdir -p ~/restore && cd ~/restore
+      # Each on its own line: set -e ignores a failure left of &&, and the
+      # rm below must never run in another directory (data/, say).
+      mkdir -p ~/restore
+      cd ~/restore
       rm -f data.db "$backup"
       rclone copy "gdrive:backups/ibp/$backup" .
       zstd -d "$backup" -o data.db
