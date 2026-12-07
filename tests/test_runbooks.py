@@ -553,7 +553,10 @@ def test_rollback_stops_if_an_upgrade_pins_a_newer_backup_meanwhile(tmp_path):
     newer.parent.mkdir()
     newer.write_text("the newer pin\n")
     # The upgrade's re-run writes its record just before the lock is free.
-    meanwhile = f'flock() {{ printf \'%s\\n\' {newer} > /srv/ibp/.backup-before-X; step flock "$@" && command flock "$@"; }}\n'
+    meanwhile = (
+        f"flock() {{ printf '%s\\n' {newer} > /srv/ibp/.backup-before-X; "
+        'step flock "$@" && command flock "$@"; }\n'
+    )
     result = run_block(root, meanwhile + rollback_block())
     assert result.status != 0
     assert "NOT ROLLED BACK: .backup-before-X changed" in result.output
