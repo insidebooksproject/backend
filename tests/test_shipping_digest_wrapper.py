@@ -5,13 +5,21 @@
 import datetime
 import importlib.machinery
 import importlib.util
+import io
 import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from ibp import clock, facilities, facility_registry, models, shipping_digest
+from ibp import (
+    clock,
+    facilities,
+    facility_registry,
+    models,
+    shipping_digest,
+    shipping_digest_pdf,
+)
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 SCRIPT = SCRIPTS / "shipping-digest" / "ibp-shipping-digest"
@@ -43,6 +51,7 @@ COMMANDS = [
         ["ibp.shipping_digest", "--month", "2026-11"],
         False,
     ),
+    (["pdf"], ["ibp.shipping_digest_pdf"], False),
     (["undecided"], ["ibp.facility_registry", "undecided"], True),
     (
         ["undecided", "--limit", "20"],
@@ -153,6 +162,8 @@ def test_the_module_accepts_each_rebuilt_command_line(module, key):
     if module[0] == "ibp.facility_registry":
         args = facility_registry.parse_args(module[1:])
         assert facility_registry.needs_key(args) is key
+    elif module[0] == "ibp.shipping_digest_pdf":
+        assert module == ["ibp.shipping_digest_pdf"]  # it takes no arguments
     else:
         today = shipping_digest.Month(2026, 12).first
         month = shipping_digest.parse_args(module[1:], today)
@@ -202,6 +213,8 @@ BAD = [
     ["show", KEY, "--key-file", "/tmp/key"],
     ["list", "--category", "undecided"],
     ["list", "extra"],
+    ["pdf", "--month", "2026-11"],
+    ["pdf", "-"],
 ]
 
 
@@ -229,10 +242,13 @@ class Recorder:  # pylint: disable=too-few-public-methods
     def __init__(self, status: int = 0):
         self.status = status
         self.commands: list[list[str]] = []
+        self.inputs: list[bytes | None] = []
 
     def __call__(self, command, **kwargs):
-        assert kwargs == {"check": False}
+        assert kwargs.pop("check") is False
+        assert set(kwargs) <= {"input"}
         self.commands.append(command)
+        self.inputs.append(kwargs.get("input"))
         return subprocess.CompletedProcess(command, self.status)
 
 
@@ -400,12 +416,42 @@ def test_the_copied_rules_equal_the_backends():
     assert wrapper.USAGE == facility_registry.USAGE == shipping_digest.USAGE
 
 
+def test_pdf_hands_its_stdin_to_the_container(host):
+    """``pdf`` passes the report on stdin to the module, unchanged, and only
+    ``pdf`` gives the container any input."""
+    _, recorder = host
+    report = b'{"schema": 2, "month": "2026-11"}\n'
+    assert wrapper.main(["pdf"], io.BytesIO(report)) == 0
+    assert wrapper.main(["list"], io.BytesIO(b"ignored")) == 0
+    assert recorder.inputs == [report, None]
+    assert recorder.commands[0][-3:] == ["python", "-m", "ibp.shipping_digest_pdf"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"", b"pdf", b"[1]", b"\xff", b"{" + b" " * wrapper.MAX_PDF_INPUT + b"}"],
+)
+def test_pdf_refuses_what_is_not_a_report_and_runs_nothing(host, capsys, data):
+    """Not a JSON object, or too large: exit 65 before the lock or docker."""
+    root, recorder = host
+    assert wrapper.main(["pdf"], io.BytesIO(data)) == wrapper.DATA_ERROR == 65
+    assert "pdf: stdin" in capsys.readouterr().err
+    assert not recorder.commands
+    assert not (root / "state").exists()
+
+
+def test_pdf_limits_equal_the_modules():
+    """The wrapper's input limit and exit status are the module's."""
+    assert wrapper.MAX_PDF_INPUT == shipping_digest_pdf.MAX_INPUT
+    assert wrapper.DATA_ERROR == shipping_digest_pdf.DATA_ERROR
+
+
 def test_the_readme_names_every_command_and_exit_status():
     """The README documents each subcommand and exit status."""
     readme = (SCRIPT.parent / "README.md").read_text()
-    for command in ("report", "undecided", "decide", "change", "show", "list"):
+    for command in ("report", "pdf", "undecided", "decide", "change", "show", "list"):
         assert f"`{command}" in readme, command
-    for status in (0, 1, 2, 3, 64, 75):
+    for status in (0, 1, 2, 3, 64, 65, 75):
         assert re.search(rf"^- {status}: ", readme, re.MULTILINE), status
     assert "ibp.job=shipping-digest" in readme
     assert "run.lock" in readme
