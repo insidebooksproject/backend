@@ -27,7 +27,7 @@ import httpx
 from pydantic import BaseModel
 
 from .base import config
-from .scrub import SECRET, scrub_secrets
+from .scrub import scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -300,62 +300,43 @@ PROVIDERS: dict[str, Provider] = {
 }
 
 
-# A URL query parameter whose name says it is a credential (the key words of
-# ``ibp/scrub.py``'s SECRET_PAIR). Its value runs to the next parameter, a
-# fragment or a space: a comma or ``;`` is part of a query value
-# (``key=public-id,private-part``), where free text would end it. So is a
-# quote with more of the URL after it (``key=public-id'private-part``); only
-# one at a space or the end, httpx's closing ``'``, ends the value.
-QUERY_SECRET = re.compile(
-    r"(?P<name>[?&][\w.%-]*(?:key|token|secret|password|passwd|pwd|signature|sig"
-    r"|auth|authorization|session|cookie|credentials?)s?=)"
-    r"(?:[^&#\s'\"]|['\"](?!\s|\Z))+",
-    re.I,
-)
-# httpx's last line on an HTTPStatusError: the same for every request but
-# for its status code, after a URL whose length varies with the search. The
-# digest fingerprints a message cut to a length, so the link would leave a
-# different fragment in each group.
-HTTPX_HELP = re.compile(r"\n?For more information check: \S+")
-
-
 def redact(message: str) -> str:
-    """Hide the secrets httpx puts in error messages via a URL.
-
-    Our own ``key=`` in a request URL, and whatever a redirect's
-    ``Location`` carries (``token=``, a session), whole to the next ``&``:
-    then the same patterns the error log's intake and digest use
-    (``ibp/scrub.py``). Each value stops at a quote that ends the URL, so
-    httpx's ``'...'`` around a URL stays paired and the digest's
-    fingerprint still replaces the URL as quoted text.
-    """
-    return scrub_secrets(QUERY_SECRET.sub(lambda m: m["name"] + SECRET, message))
+    """Hide API keys that httpx puts in error messages via the URL."""
+    return re.sub(r"key=[^&\s]+", "key=***", message)
 
 
 def describe_error(error: BaseException) -> str:
-    """A provider failure for the log: its class name, then its redacted text.
+    """A provider failure for the log: its class name, then why.
 
     httpx's timeouts (``ReadTimeout``, ``ConnectTimeout``) have no text at
     all, so the class name is often the only reason the log can give.
-    httpx's link to an explanation of the status code is left out.
 
-    A redirect is told by where it went, not by the URL asked for as well
-    (the log line names the provider and the ISBN or title search): a
-    second quoted URL would put the digest's cut at a length in one or the
-    other as the search's length varies, and split the group.
+    An HTTP status error is its code and standard reason phrase, and for a
+    redirect the host it went to: never its URLs, as the one asked for has
+    our API key and the search in it, and a redirect's ``Location`` is the
+    provider's to fill (a session, a token). The log line already names the
+    provider and the ISBN or title, so the digest groups one failure as one.
+
+    Any other text has its keys hidden (``ibp/scrub.py`` too).
     """
-    if (
-        isinstance(error, httpx.HTTPStatusError)
-        and error.response.has_redirect_location
-    ):
-        response = error.response
-        text = redact(
-            f"Redirect response '{response.status_code} {response.reason_phrase}'"
-            f" to '{response.headers['location']}'"
-        )
-    else:
-        text = HTTPX_HELP.sub("", redact(str(error))).strip()
-    return f"{type(error).__name__}: {text}" if text else type(error).__name__
+    name = type(error).__name__
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        text = f"{code} {httpx.codes.get_reason_phrase(code)}".strip()
+        host = redirect_host(error.response)
+        return f"{name}: {text} to {host}" if host else f"{name}: {text}"
+    text = scrub_secrets(redact(str(error))).strip()
+    return f"{name}: {text}" if text else name
+
+
+def redirect_host(response: httpx.Response) -> str:
+    """The host a redirect points to, or ``""`` if it isn't one (or has none)."""
+    if not response.has_redirect_location:
+        return ""
+    try:
+        return response.request.url.join(response.headers["location"]).host
+    except httpx.InvalidURL:
+        return ""
 
 
 async def fetch_candidates(isbn: str) -> dict[str, Candidate]:

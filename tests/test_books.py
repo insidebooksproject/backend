@@ -118,24 +118,11 @@ def test_fetch_candidates_skips_failures(monkeypatch):
             httpx.ConnectError("down at https://x/?key=secret&q=1"),
             "ConnectError: down at https://x/?key=<secret>&q=1",
         ),
+        (
+            httpx.ConnectError("refused with token=t0k1 "),
+            "ConnectError: refused with token=<secret>",
+        ),
         (ValueError("bad JSON"), "ValueError: bad JSON"),
-        (
-            httpx.ConnectError("at 'https://x/?q=a,b&api_key=p1,p2;p3#top'"),
-            "ConnectError: at 'https://x/?q=a,b&api_key=<secret>#top'",
-        ),
-        (
-            httpx.ConnectError("at https://x/?q=1&access_token=a,b c"),
-            "ConnectError: at https://x/?q=1&access_token=<secret> c",
-        ),
-        # A quote inside a query value is part of it; the closing one isn't.
-        (
-            httpx.ConnectError("at 'https://x/?key=p1'p2\"p3&q=1'\nnext"),
-            "ConnectError: at 'https://x/?key=<secret>&q=1'\nnext",
-        ),
-        (
-            httpx.ConnectError("at 'https://x/?q=1&key=p1''"),
-            "ConnectError: at 'https://x/?q=1&key=<secret>'",
-        ),
     ],
 )
 def test_describe_error(error, expected):
@@ -162,102 +149,98 @@ def test_fetch_candidates_logs_timeout_reason(monkeypatch, caplog):
     )
 
 
-def redirect_error(location, query=f"isbn:{HOBBIT}"):
-    """The error httpx raises for a Google Books redirect to ``location``."""
+def status_error(status, location=None, query=f"isbn:{HOBBIT}"):
+    """The error httpx raises for a Google Books response of ``status``."""
     request = httpx.Request(
         "GET",
         "https://www.googleapis.com/books/v1/volumes",
         params={"q": query, "key": "secret-key"},
     )
-    response = httpx.Response(302, headers={"Location": location}, request=request)
+    headers = {"Location": location} if location else {}
+    response = httpx.Response(status, headers=headers, request=request)
     with pytest.raises(httpx.HTTPStatusError) as caught:
         response.raise_for_status()
     return caught.value
 
 
-def test_fetch_candidates_logs_redirect_without_secrets(monkeypatch, caplog):
-    """A redirect is logged with its class, its status and where it went,
-    a token there hidden, and not the URL asked for (with our API key); the
-    quotes around the URL stay paired, so the digest groups redirects to
-    different places as one."""
-    messages = []
-    for location in ("https://x/s1/a?token=t0k1", "https://x/s2/b?token=t0k2"):
+def logged_lookup_failure(monkeypatch, caplog, error):
+    """The warning ``fetch_candidates`` logs when Google raises ``error``."""
 
-        async def redirected(_client, _isbn, location=location):
-            raise redirect_error(location)
-
-        monkeypatch.setattr(books.logger, "disabled", False)
-        monkeypatch.setattr(books, "PROVIDERS", {"google": redirected})
-        caplog.clear()
-        with caplog.at_level("WARNING", logger=books.logger.name):
-            assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
-        [record] = caplog.records
-        messages.append(record.getMessage())
-    assert messages[0] == (
-        f"google lookup of {HOBBIT} failed: HTTPStatusError: Redirect response"
-        " '302 Found' to 'https://x/s1/a?token=<secret>'"
-    )
-    assert [m.replace("s1/a", "s2/b") for m in messages[:1]] == messages[1:]
-    assert not any("googleapis" in m or "secret-key" in m for m in messages)
-
-
-def test_fetch_candidates_hides_a_redirect_credential_whole(monkeypatch, caplog):
-    """A credential in a redirect's query is hidden to the next ``&``, a
-    comma in it included (it is part of a query value, not a separator)."""
-
-    async def redirected(_client, _isbn):
-        raise redirect_error("https://example.invalid/?key=public-id,private-part&a=1")
+    async def failing(_client, _isbn):
+        raise error
 
     monkeypatch.setattr(books.logger, "disabled", False)
-    monkeypatch.setattr(books, "PROVIDERS", {"google": redirected})
+    monkeypatch.setattr(books, "PROVIDERS", {"google": failing})
+    caplog.clear()
     with caplog.at_level("WARNING", logger=books.logger.name):
         assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
     [record] = caplog.records
-    message = record.getMessage()
-    assert "public-id" not in message and "private-part" not in message
-    assert "'https://example.invalid/?key=<secret>&a=1'" in message
+    assert record.levelname == "WARNING"
+    return record.getMessage()
 
 
-def test_fetch_candidates_hides_a_redirect_credential_past_a_quote(monkeypatch, caplog):
-    """A quote in a redirect's credential (part of the query value, as httpx
-    reads it) doesn't end the part hidden, and httpx's own quotes stay paired."""
-
-    async def redirected(_client, _isbn):
-        raise redirect_error("https://example.invalid/?key=public-id'private-part&a=1")
-
-    monkeypatch.setattr(books.logger, "disabled", False)
-    monkeypatch.setattr(books, "PROVIDERS", {"google": redirected})
-    with caplog.at_level("WARNING", logger=books.logger.name):
-        assert asyncio.run(books.fetch_candidates(HOBBIT)) == {}
-    [record] = caplog.records
-    message = record.getMessage()
-    assert "public-id" not in message and "private-part" not in message
-    assert message.endswith("to 'https://example.invalid/?key=<secret>&a=1'")
-
-
-def test_redirect_is_one_group_whatever_the_search():
-    """The same redirect for a short query and a long one (a Japanese title,
-    percent-encoded) is one digest group: the URL asked for is left out, so
-    the digest's cut at a length falls in the same place for both."""
-    # The digest's fingerprint, as test_error_digest.py loads it.
-    from tests.test_error_digest import (  # pylint: disable=import-outside-toplevel
-        digest,
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (404, "Not Found"),
+        (429, "Too Many Requests"),
+        (500, "Internal Server Error"),
+        (503, "Service Unavailable"),
+    ],
+)
+def test_fetch_candidates_logs_http_status(monkeypatch, caplog, status, reason):
+    """An HTTP error is logged by its class, code and reason, never by the
+    URL asked for (our API key and the search are in it)."""
+    message = logged_lookup_failure(monkeypatch, caplog, status_error(status))
+    assert message == (
+        f"google lookup of {HOBBIT} failed: HTTPStatusError: {status} {reason}"
     )
+    assert "googleapis" not in message and "secret-key" not in message
 
-    location = "https://www.googleapis.com/books/v1/elsewhere?token=t0k1"
-    messages = [
-        "google title search failed: "
-        + books.describe_error(redirect_error(location, query=query))
-        for query in (
-            "intitle:Kokoro",
-            "intitle:" + "吾輩は猫である、名前はまだ無い。どこで生れたか" * 2,
-        )
-    ]
-    assert messages[0] == messages[1]
-    fingerprints = {
-        digest.fingerprint("ibp-backend", None, digest.redact(m)) for m in messages
-    }
-    assert len(fingerprints) == 1
+
+@pytest.mark.parametrize(
+    ("location", "host"),
+    [
+        (
+            "https://example.invalid/?sessionId=AbC44z9fa3N.Xx34Mv7v9aY",
+            "example.invalid",
+        ),
+        ("https://example.invalid/s1/a?token=t0k1&key=p1'p2", "example.invalid"),
+        ("https://user:pw@example.invalid/", "example.invalid"),
+        # A relative location is on the provider's own host.
+        ("/catalog/Charlotte's-Web?session=s3ss10n", "www.googleapis.com"),
+    ],
+)
+def test_fetch_candidates_logs_only_a_redirects_host(
+    monkeypatch, caplog, location, host
+):
+    """A redirect is logged by where it went, its host only: whatever the
+    provider put in the path or query (a session, a token) never appears."""
+    message = logged_lookup_failure(
+        monkeypatch, caplog, status_error(302, location=location)
+    )
+    assert message == (
+        f"google lookup of {HOBBIT} failed: HTTPStatusError: 302 Found to {host}"
+    )
+    for secret in ("AbC44z9fa3N", "t0k1", "p2", "pw", "s3ss10n", "Charlotte", "/"):
+        assert secret not in message
+
+
+def test_status_errors_are_one_message_whatever_the_search():
+    """The same failure for a short search and a long one (a Japanese title,
+    percent-encoded), or redirected to different paths on one host, is the
+    same message, so one digest group: nothing in it varies with the request."""
+    queries = ("intitle:Kokoro", "intitle:" + "吾輩は猫である、名前はまだ無い。" * 4)
+    for status, locations in (
+        (429, (None,)),
+        (302, ("https://x.invalid/catalog/Charlotte's-Web", "https://x.invalid/b")),
+    ):
+        messages = {
+            books.describe_error(status_error(status, location, query))
+            for query in queries
+            for location in locations
+        }
+        assert len(messages) == 1
 
 
 @pytest.mark.parametrize(

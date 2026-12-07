@@ -379,14 +379,10 @@ def test_fetch_search_candidates_logs_timeout_reason(monkeypatch, caplog):
     assert record.getMessage() == "google title search failed: ReadTimeout"
 
 
-def test_google_rate_limit_is_one_group_whatever_the_title(monkeypatch, caplog):
-    """Google's HTTP 429 for a short and a long title is one digest group:
-    httpx's trailing help link is left out, so the digest's cut at a length
-    can't leave a different fragment of it in each message."""
-    # The digest's fingerprint, as test_error_digest.py loads it.
-    from tests.test_error_digest import (  # pylint: disable=import-outside-toplevel
-        digest,
-    )
+def test_google_rate_limit_logs_its_status_not_its_url(monkeypatch, caplog):
+    """Google's HTTP 429 is logged by its class, code and reason, the same
+    for a short title and a long one: the URL asked for (our API key and the
+    title in it) is left out."""
 
     def rate_limited(request):
         return httpx.Response(429, request=request)
@@ -401,7 +397,6 @@ def test_google_rate_limit_is_one_group_whatever_the_title(monkeypatch, caplog):
     monkeypatch.setattr(book_search.logger, "disabled", False)
     monkeypatch.setattr(book_search, "setting", lambda _option: "goog-key-123")
     monkeypatch.setattr(book_search, "SEARCH_PROVIDERS", {"google": google})
-    messages = []
     long_title = (
         "The Autobiography of Malcolm X: As Told to Alex Haley, with a New Introduction"
     )
@@ -410,19 +405,9 @@ def test_google_rate_limit_is_one_group_whatever_the_title(monkeypatch, caplog):
         with caplog.at_level("WARNING", logger=book_search.logger.name):
             assert asyncio.run(book_search.fetch_search_candidates(title, "A")) is None
         [record] = caplog.records
-        messages.append(record.getMessage())
-    for message in messages:
-        assert message.startswith(
-            "google title search failed: HTTPStatusError: Client error "
-            "'429 Too Many Requests' for url "
+        assert record.getMessage() == (
+            "google title search failed: HTTPStatusError: 429 Too Many Requests"
         )
-        assert "goog-key-123" not in message and "&key=<secret>'" in message
-        assert "For more information" not in message
-    # As the digest reads a message: redacted (and cut to a length) first.
-    fingerprints = {
-        digest.fingerprint("ibp-backend", None, digest.redact(m)) for m in messages
-    }
-    assert len(fingerprints) == 1
 
 
 # --- Guard ---------------------------------------------------------------------
