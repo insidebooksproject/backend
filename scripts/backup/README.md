@@ -48,12 +48,15 @@ it from scratch, do so on a machine with a browser and copy the file over:
 
 ## Restore
 
-Fetch and check the backup first; this touches nothing live:
+Fetch and check the backup first; this touches nothing live. The backups'
+names give the Pi's local date and time they were taken:
 
     mkdir -p ~/restore && cd ~/restore
+    rclone lsf gdrive:backups/ibp/ | sort | tail -n 5   # the newest on Drive
+    ls ~/backups/ibp/ ~/backups/ibp-pinned/             # the newest here, and the upgrades' pins
     rclone copy gdrive:backups/ibp/data-YYYY-MM-DD_HHMM.db.zst .   # or cp from ~/backups/ibp/
-    zstd -d data-YYYY-MM-DD_HHMM.db.zst -o data.db
-    sqlite3 data.db "PRAGMA integrity_check;"     # must print: ok
+    zstd -d -f data-YYYY-MM-DD_HHMM.db.zst -o data.db   # -f: replaces an earlier restore's data.db
+    sqlite3 data.db "PRAGMA integrity_check;"           # must print: ok
 
 Then swap it in with the block below. Two timers start jobs that open the
 database: the shipment sync (daily 07:30, which also migrates it on start)
