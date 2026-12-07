@@ -423,7 +423,10 @@ tag> <new tag> -- scripts/shipment-sync scripts/shipping-digest` in a
 checkout of this repo; reinstall each from a checkout of the old tag as its
 README says): a newer wrapper can call what the old image lacks (v1.0.25's
 `ibp-shipping-digest pdf` runs `ibp.shipping_digest_pdf`, which v1.0.24
-doesn't have).
+doesn't have). A wrapper the old tag doesn't have at all is removed
+instead: `ibp-shipping-digest` came with v1.0.24, so rolling back to
+v1.0.23 or earlier means `rm ~/.local/bin/ibp-shipping-digest` (its
+modules aren't in those images).
 
 Without a database migration, roll back by putting back the `.env` the
 upgrade saved, and the `compose.yaml` and `nginx.conf` it kept if it
@@ -613,5 +616,5 @@ old wrappers are in place:
       if [ "$was_enabled" = enabled ]; then resume="sudo systemctl enable ibp-shipment-sync.timer"; fi
       if [ "$was_active" = active ]; then resume="${resume:+$resume && }sudo systemctl start ibp-shipment-sync.timer"; fi
       resume=${resume:-nothing: it was disabled and stopped before the upgrade}
-      echo "ROLLED BACK to $previous_tag, healthy; the database it replaced is in /srv/ibp/$aside (if an earlier attempt stopped after its swap, the database from before the rollback is in the data/before-rollback-* directory whose .env names <new tag>). The shipment timer is still disabled: first reinstall the old wrappers (ibp-shipment-sync with its units, ibp-shipping-digest) from a checkout of $previous_tag if they changed since, then put the timer back as it was before the upgrade ($resume; the state is in /srv/ibp/$sync_was, which you can delete then)."
+      echo "ROLLED BACK to $previous_tag, healthy; the database it replaced is in /srv/ibp/$aside (if an earlier attempt stopped after its swap, the database from before the rollback is in the data/before-rollback-* directory whose .env names <new tag>). The shipment timer is still disabled: first reinstall the old wrappers (ibp-shipment-sync with its units, ibp-shipping-digest) from a checkout of $previous_tag if they changed since, removing ~/.local/bin/ibp-shipping-digest if $previous_tag has no scripts/shipping-digest/ (v1.0.23 and earlier), then put the timer back as it was before the upgrade ($resume; the state is in /srv/ibp/$sync_was, which you can delete then)."
     )
