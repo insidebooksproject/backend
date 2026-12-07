@@ -302,11 +302,14 @@ PROVIDERS: dict[str, Provider] = {
 
 # A URL query parameter whose name says it is a credential (the key words of
 # ``ibp/scrub.py``'s SECRET_PAIR). Its value runs to the next parameter, a
-# fragment, a space or a quote: a comma or ``;`` is part of a query value
-# (``key=public-id,private-part``), where free text would end it.
+# fragment or a space: a comma or ``;`` is part of a query value
+# (``key=public-id,private-part``), where free text would end it. So is a
+# quote with more of the URL after it (``key=public-id'private-part``); only
+# one at a space or the end, httpx's closing ``'``, ends the value.
 QUERY_SECRET = re.compile(
     r"(?P<name>[?&][\w.%-]*(?:key|token|secret|password|passwd|pwd|signature|sig"
-    r"|auth|authorization|session|cookie|credentials?)s?=)[^&#\s'\"]+",
+    r"|auth|authorization|session|cookie|credentials?)s?=)"
+    r"(?:[^&#\s'\"]|['\"](?!\s|\Z))+",
     re.I,
 )
 # httpx's last line on an HTTPStatusError: the same for every request but
@@ -322,9 +325,9 @@ def redact(message: str) -> str:
     Our own ``key=`` in a request URL, and whatever a redirect's
     ``Location`` carries (``token=``, a session), whole to the next ``&``:
     then the same patterns the error log's intake and digest use
-    (``ibp/scrub.py``). Each value stops at a quote, so httpx's ``'...'``
-    around a URL stays paired and the digest's fingerprint still replaces
-    the URL as quoted text.
+    (``ibp/scrub.py``). Each value stops at a quote that ends the URL, so
+    httpx's ``'...'`` around a URL stays paired and the digest's
+    fingerprint still replaces the URL as quoted text.
     """
     return scrub_secrets(QUERY_SECRET.sub(lambda m: m["name"] + SECRET, message))
 
@@ -335,8 +338,23 @@ def describe_error(error: BaseException) -> str:
     httpx's timeouts (``ReadTimeout``, ``ConnectTimeout``) have no text at
     all, so the class name is often the only reason the log can give.
     httpx's link to an explanation of the status code is left out.
+
+    A redirect is told by where it went, not by the URL asked for as well
+    (the log line names the provider and the ISBN or title search): a
+    second quoted URL would put the digest's cut at a length in one or the
+    other as the search's length varies, and split the group.
     """
-    text = HTTPX_HELP.sub("", redact(str(error))).strip()
+    if (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.has_redirect_location
+    ):
+        response = error.response
+        text = redact(
+            f"Redirect response '{response.status_code} {response.reason_phrase}'"
+            f" to '{response.headers['location']}'"
+        )
+    else:
+        text = HTTPX_HELP.sub("", redact(str(error))).strip()
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
