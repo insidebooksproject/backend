@@ -6,6 +6,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import anthropic
 import httpx
 import pytest
 import sqlalchemy
@@ -181,6 +182,44 @@ def test_fetch_candidates_logs_redirect_without_secrets(monkeypatch, caplog):
         assert "secret-key" not in message and "t0k" not in message
         assert f"&key=<secret>'" in message and "?token=<secret>'" in message
     assert [m.replace("s1/a", "s2/b") for m in messages[:1]] == messages[1:]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        anthropic.APITimeoutError(request=httpx.Request("POST", "https://x")),
+        anthropic.APIConnectionError(request=httpx.Request("POST", "https://x")),
+    ],
+)
+def test_ask_claude_logs_connection_error_type(monkeypatch, caplog, error):
+    """A Claude connection failure names its class as well as its text."""
+
+    class Messages:  # pylint: disable=too-few-public-methods
+        """A fake ``messages`` whose ``parse`` fails."""
+
+        async def parse(self, **_kwargs):
+            """Fail."""
+            raise error
+
+    class Client:  # pylint: disable=too-few-public-methods
+        """A fake ``AsyncAnthropic``."""
+
+        def __init__(self, **_kwargs):
+            self.messages = Messages()
+
+        async def close(self):
+            """Nothing to close."""
+
+    monkeypatch.setattr(books.anthropic, "AsyncAnthropic", Client)
+    monkeypatch.setattr(books, "setting", lambda option, fallback="": "sk-test")
+    monkeypatch.setattr(books.logger, "disabled", False)
+    with caplog.at_level("WARNING", logger=books.logger.name):
+        assert asyncio.run(books.merge_with_claude(HOBBIT, {})) is None
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert record.getMessage() == (
+        f"Claude merge of {HOBBIT} failed: {type(error).__name__}: {error}"
+    )
 
 
 CANDIDATES = {

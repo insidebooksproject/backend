@@ -425,7 +425,7 @@ async def ask_claude(
         logger.warning("Claude %s failed: HTTP %s", what, error.status_code)
         return None
     except anthropic.APIConnectionError as error:
-        logger.warning("Claude %s failed: %s", what, error)
+        logger.warning("Claude %s failed: %s", what, describe_error(error))
         return None
     finally:
         await client.close()
