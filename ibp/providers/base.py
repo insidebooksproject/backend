@@ -66,7 +66,8 @@ def wrap_query(wrapped):
             except Exception as error:  # pylint: disable=broad-exception-caught
                 error_name = error.__class__.__name__
                 message = f"Query returned '{error_name}: {error}'."
-                logger.error(message)
+                # With the exception, so the error log has its traceback.
+                logger.error(message, exc_info=error)
                 # Lets a caller tell which provider failed (see api.search_inmates).
                 error.jurisdiction = jurisdiction  # type: ignore[attr-defined]
                 errors.append(error)

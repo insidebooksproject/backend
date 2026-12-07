@@ -23,6 +23,7 @@ from .inmate_search import (
     query_inmates_by_name,
     stale_inmate_clause,
 )
+from .providers.base import PROVIDERS
 from .upsert import inmates_by_inmate_id as upsert_inmates_by_inmate_id
 from .upsert import inmates_by_name as upsert_inmates_by_name
 
@@ -63,6 +64,41 @@ async def query_inmates_by_inmate_id(session: AsyncSession, inmate_id: int):
     )
 
 
+async def upsert_inmates_by_name_candidates(
+    session: AsyncSession, candidates: list[tuple[str, str]]
+) -> tuple[list[Exception], set[str]]:
+    """Upsert every candidate (first, last) ordering's provider matches.
+
+    Returns the providers' errors and the jurisdictions that capped an
+    answer (see :class:`providers.Results`). A provider that failed for one
+    ordering is not asked again for the rest: in an outage each ask would
+    wait out the timeout and log another error. Its error is already
+    returned, so the volunteer still sees it and its rows are still not
+    stale. A capped provider answered, so it is still asked.
+    """
+    errors: list[Exception] = []
+    incomplete: set[str] = set()
+    failed: set[str] = set()
+
+    for first, last in candidates:
+        asking = [name for name in PROVIDERS if name not in failed]
+        if not asking:
+            break
+        results = await upsert_inmates_by_name(
+            session, first, last, jurisdictions=asking
+        )
+        errors.extend(results.errors)
+        incomplete.update(results.incomplete)
+        # An error naming no provider could be anyone's, so it skips nobody.
+        failed.update(
+            error.jurisdiction
+            for error in results.errors
+            if hasattr(error, "jurisdiction")
+        )
+
+    return errors, incomplete
+
+
 @app.get("/inmates", response_model=schemas.InmateSearchResults)
 async def search_inmates(
     session: AsyncSession = Depends(get_session),
@@ -96,11 +132,9 @@ async def search_inmates(
             raise HTTPException(status_code=status_code, detail=detail)
 
         logger.debug("searching by name (%d candidate orderings)", len(candidates))
-        incomplete: set[str] = set()
-        for first, last in candidates:
-            results = await upsert_inmates_by_name(session, first, last)
-            errors.extend(results.errors)
-            incomplete.update(results.incomplete)
+        errors, incomplete = await upsert_inmates_by_name_candidates(
+            session, candidates
+        )
 
         stale = stale_inmate_clause(candidates, errors, incomplete)
         inmates = await query_inmates_by_name(session, candidates, ~stale)

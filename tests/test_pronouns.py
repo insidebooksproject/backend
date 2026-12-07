@@ -130,7 +130,7 @@ def by_id(monkeypatch):
 def by_name(monkeypatch):
     """Fake provider name query answering with the inmate; see ``.calls``."""
 
-    async def query(first, last, timeout=None):
+    async def query(first, last, timeout=None, jurisdictions=None):
         query.calls.append((first, last))
         return providers.Results([_result()], [], [])
 

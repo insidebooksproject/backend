@@ -1,6 +1,6 @@
 """IBP inmate provider upsert methods."""
 
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy.future import select
 
@@ -86,17 +86,23 @@ async def refresh_inmate(
 
 
 async def inmates_by_name(
-    session, first_name: str, last_name: str
+    session,
+    first_name: str,
+    last_name: str,
+    jurisdictions: Optional[Iterable[providers.Jurisdiction]] = None,
 ) -> providers.Results:
     """Upsert from inmate providers by name.
 
+    Only ``jurisdictions``' providers are asked (every one's if ``None``).
     Returns the providers' results, whose ``errors`` and ``incomplete`` say
     which jurisdictions failed or capped their answer.
     """
     timeout = config.getfloat("providers", "timeout")
 
     # pylint: disable=no-value-for-parameter
-    results = await providers.query_by_name(first_name, last_name, timeout=timeout)
+    results = await providers.query_by_name(
+        first_name, last_name, jurisdictions=jurisdictions, timeout=timeout
+    )
 
     async with session.begin_nested():
         for response in results.inmates:
