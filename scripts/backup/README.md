@@ -93,8 +93,9 @@ anything, and holds it to the end, until the timers are back: a sync, a
 shipping digest, an upgrade, a rollback or another restore holding it
 stops the block with nothing changed. A sync the shipment timer starts at
 once, as it is put back, for a 07:30 run missed during the restore finds
-the lock still held and is skipped (status 75, not a failure); run
-`~/.local/bin/ibp-shipment-sync` by hand afterwards rather than wait a day. Two timers start jobs that open the database: the shipment sync
+the lock still held and is skipped (status 75, not a failure): the next
+day's run catches up, or run `~/.local/bin/ibp-shipment-sync` once the
+block is done. Two timers start jobs that open the database: the shipment sync
 (daily 07:30, which also migrates it on start) and this backup (Mon & Fri
 13:00). The block disables and stops both (`disable --now`: both are
 `Persistent=true`, so a timer only stopped would start a missed run as soon

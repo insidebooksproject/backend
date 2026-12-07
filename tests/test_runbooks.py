@@ -410,10 +410,20 @@ def test_rollback_stopped_mid_swap_keeps_the_database_with_its_wal(tmp_path):
 
 
 def test_rollback_holds_the_sync_lock_through_the_switch(tmp_path):
-    """A stand-in sync trying the run lock while the database and tag are
-    switched is refused; the block also fails clearly if a sync holds it."""
+    """A stand-in sync trying the run lock while the timers are recorded and
+    disabled, the database and tag switched and the backup timer put back
+    is refused; the block also fails clearly, having recorded and changed
+    no timer, if a sync (or a restore, or an upgrade) holds it."""
     root = sandbox(tmp_path)
-    for probe in ("mv data/data.db", "mv .env.restoring", "docker compose up"):
+    for probe in (
+        "systemctl show -p UnitFileState --value ibp-backup.timer",
+        "systemctl disable --now",
+        "mv data/data.db",
+        "mv .env.restoring",
+        "docker compose up",
+        "systemctl enable ibp-backup.timer",
+        "rm -f .backup-timer-before-rollback",
+    ):
         (root.parent / "probe").unlink(missing_ok=True)
         result = run_block(
             sandbox(tmp_path / probe.replace(" ", "_")),
@@ -437,8 +447,12 @@ def test_rollback_holds_the_sync_lock_through_the_switch(tmp_path):
             locker.wait()
             lock.close()
     assert result.status != 0
-    assert "a shipment sync holds its run lock" in result.output
-    assert (held / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
+    assert "holds the sync's run lock; this attempt changed nothing" in result.output
+    assert result.steps[-1] == "flock -n 9"
+    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
+    srv = held / "srv" / "ibp"
+    assert not list(srv.glob(".*-timer-before-rollback*"))
+    assert (srv / "data" / "data.db").read_text() == "live database\n"
 
 
 def test_rollback_leaves_the_timer_stopped_and_says_when_to_start_it(tmp_path):
@@ -544,21 +558,31 @@ def test_rollback_refuses_to_run_as_another_user(tmp_path):
     assert result.steps == ["cd /srv/ibp"]
 
 
+# Each block with the steps that must come after its drain. The rollback and
+# the upgrade take the lock before they touch a timer, so before the drain.
 DRAINING = [
-    pytest.param(rollback_block, id="rollback"),
-    pytest.param(upgrade_block, id="upgrade"),
+    pytest.param(rollback_block, ("compose down",), id="rollback"),
+    pytest.param(
+        upgrade_block,
+        ("systemctl start ibp-backup.service", "mv .env.next"),
+        id="upgrade",
+    ),
     *(
-        pytest.param(lambda readme=readme: pre_upgrade_block(readme), id=readme)
+        pytest.param(
+            lambda readme=readme: pre_upgrade_block(readme),
+            ("install -D",),
+            id=readme,
+        )
         for readme in RUNBOOKS
     ),
 ]
 
 
-@pytest.mark.parametrize("block", DRAINING)
+@pytest.mark.parametrize("block, later", DRAINING)
 @pytest.mark.parametrize(
     "env", [{"STATE": "activating"}, {"STATE": "active"}, {"CONTAINERS": "abc123"}]
 )
-def test_drain_waits_while_a_sync_runs(tmp_path, block, env):
+def test_drain_waits_while_a_sync_runs(tmp_path, block, later, env):
     """A sync still running (the service active or activating, or a one-off
     container) keeps the drain waiting: with a stand-in that never stops,
     the block never gets past it."""
@@ -585,8 +609,8 @@ def test_drain_waits_while_a_sync_runs(tmp_path, block, env):
     log = (tmp_path / "log").read_text()
     # The upgrade's .env edit is on a copy, before the drain; the copy
     # replaces .env (mv .env.next-...) only after it.
-    for later in ("flock", "install -D", "compose down", "mv .env.next"):
-        assert later not in log
+    for step in later:
+        assert step not in log
 
 
 def test_upgrade_run_again_keeps_the_first_saved_tag(tmp_path):
@@ -706,8 +730,8 @@ def test_upgrade_switches_only_after_a_backup(tmp_path, edited, shell, owner):
     steps = result.steps
     order = [
         "nano .env.next-X",
-        DISABLE,
         "flock -n 9",
+        DISABLE,
         "systemctl start ibp-backup.service",
         "mkdir -p /home/backups/ibp-pinned",
         install,
@@ -730,9 +754,38 @@ def test_upgrade_switches_only_after_a_backup(tmp_path, edited, shell, owner):
     assert f"Backup for a rollback: {pinned}" in result.output
 
 
-@pytest.mark.parametrize(
-    "step", [DISABLE, "flock -n 9", "systemctl start ibp-backup.service"]
-)
+def test_upgrade_takes_the_lock_before_it_touches_the_timer(tmp_path):
+    """The reported case for the rollback, which the upgrade shared: a
+    restore (or rollback) holding the lock has disabled the timers, so an
+    upgrade recording the timer then would keep "disabled" as the state to
+    put back. The upgrade takes the lock first: held, it stops having
+    recorded and changed nothing; free, it holds it while it records and
+    disables the timer."""
+    held = fresh_upgrade(tmp_path, "held")
+    (held / "home" / LOCK).parent.mkdir(parents=True)
+    locker = subprocess.Popen(  # pylint: disable=consider-using-with
+        ["flock", str(held / "home" / LOCK), "sleep", "5"]
+    )
+    try:
+        subprocess.run(["sleep", "0.2"], check=True)
+        result = run_block(held, upgrade_block())
+    finally:
+        locker.kill()
+        locker.wait()
+    assert result.status != 0
+    assert "holds the sync's run lock; wait for it to finish" in result.output
+    assert "nothing has changed" in result.output
+    assert result.steps[-1] == "flock -n 9"
+    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
+    assert not (held / "srv" / "ibp" / ".shipment-timer-before-X").exists()
+    assert (held / UPGRADE_ENV).read_text() == "IBP_TAG=v1.0.0\n"
+    for probe in ("systemctl show -p UnitFileState", DISABLE):
+        name = probe.replace(" ", "_")
+        run_block(fresh_upgrade(tmp_path, name), upgrade_block(), env={"PROBE": probe})
+        assert (tmp_path / name / "probe").read_text() == "refused\n", probe
+
+
+@pytest.mark.parametrize("step", [DISABLE, "systemctl start ibp-backup.service"])
 def test_upgrade_stopped_before_the_switch_leaves_the_running_version(tmp_path, step):
     """A failed backup (or drain, or lock) leaves .env naming the running
     version, so a reboot runs the old image, and the log owner untouched;

@@ -162,10 +162,12 @@ sync can start on either image until the new version is up:
    while nothing else has changed: its `IBP_TAG` must be the new tag (and
    an `IBP_TAG` exported in the shell, which compose would use instead,
    must match it), the ids numbers.
-2. The shipment timer is disabled and stopped (`disable --now`), so not
-   even a reboot starts a sync until the end; whether it was enabled and
-   running is kept, once. The block waits for a running sync and holds the
-   sync's run lock.
+2. The block takes the sync's run lock and holds it to the end: a sync, a
+   shipping digest, a restore, a rollback or another upgrade holding it
+   stops the block with nothing changed. Then the shipment timer is
+   disabled and stopped (`disable --now`), so not even a reboot starts a
+   sync until the end; whether it was enabled and running is kept, once.
+   The block waits for a sync the lock doesn't cover (an older wrapper's).
 3. A fresh backup (`ibp-backup`, which reads only the database, not
    `.env`), stopping if it fails. That backup is copied, never moved, to
    `~/backups/ibp-pinned/before-<new tag>-<time>.db.zst`, outside the
@@ -260,15 +262,22 @@ and the timer's first recorded state.
         }
         log_uid=$(owner_id IBP_UID)
         log_gid=$(owner_id IBP_GID)
+      fi
+      # Hold the sync's run lock (the wrapper's) from before the timer is
+      # recorded or changed to the end, so no sync can start until the block
+      # is done, and no restore, rollback or other upgrade records or
+      # changes the timer meanwhile.
+      mkdir -p ~/.local/state/ibp-shipment-sync
+      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
+      flock -n 9 || { echo "NOT UPGRADED: a shipment sync, a shipping digest, a restore, a rollback or another upgrade holds the sync's run lock; wait for it to finish and run this block again; $left"; exit 1; }
+      if [ "$live_tag" != "<new tag>" ] && [ ! -e "$timer_was" ]; then
         # No sync may start, not even after a reboot, until the new version
         # is up: one on either image could migrate the database before the
         # backup, or past the running web image. Whether the timer was
         # enabled and running is kept, once, to put it back at the end.
-        if [ ! -e "$timer_was" ]; then
-          enabled=$(systemctl show -p UnitFileState --value ibp-shipment-sync.timer)
-          active=$(systemctl show -p ActiveState --value ibp-shipment-sync.timer)
-          printf '%s %s\n' "$enabled" "$active" > "$timer_was"
-        fi
+        enabled=$(systemctl show -p UnitFileState --value ibp-shipment-sync.timer)
+        active=$(systemctl show -p ActiveState --value ibp-shipment-sync.timer)
+        printf '%s %s\n' "$enabled" "$active" > "$timer_was"
       fi
       # A finishing run after the timer was already put back has no record.
       was_enabled=restored was_active=restored
@@ -281,10 +290,11 @@ and the timer's first recorded state.
         left="the shipment timer may be disabled; .env (still $live_tag) and the log owner are unchanged, so the current version still runs; to stay on it, resume the timer: $resume"
         sudo systemctl disable --now ibp-shipment-sync.timer
         left="the shipment timer is disabled; .env (still $live_tag) and the log owner are unchanged, so the current version still runs; to stay on it, resume the timer: $resume"
-        # Wait for a sync already running: the service (a running oneshot is
-        # "activating") and any one-off backend container (an older wrapper's has
-        # no label of its own). Each query must succeed: a failed one stops the
-        # block instead of reading as "nothing running".
+        # Wait for a sync the lock doesn't cover: the service (a running
+        # oneshot is "activating") and any one-off backend container (an older
+        # wrapper takes no lock, and its container has no label of its own).
+        # Each query must succeed: a failed one stops the block instead of
+        # reading as "nothing running".
         while :; do
           state=$(systemctl show -p ActiveState --value ibp-shipment-sync.service)
           case "$state" in active | activating | deactivating | reloading) sleep 5; continue ;; esac
@@ -293,11 +303,6 @@ and the timer's first recorded state.
           sleep 5
         done
       fi
-      # Hold the sync's run lock (the wrapper's) for the rest of the block, so
-      # no sync can start until it is done.
-      mkdir -p ~/.local/state/ibp-shipment-sync
-      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
-      flock -n 9 || { echo "NOT UPGRADED: a shipment sync holds its run lock; wait for it to finish and run this block again; $left"; exit 1; }
       if [ "$live_tag" != "<new tag>" ]; then
         # A fresh backup of the database as the current version left it; the
         # service fails if the backup does (an integrity check included). It
@@ -448,8 +453,11 @@ files, which must not stay beside the restored database, in a new
 `nginx.conf` it replaces. It checks the backup before it stops anything
 (`integrity_check` must print `ok`, and it must have IBP's core tables, as
 `ibp-backup` checks each backup), so a bad one leaves the running version
-up. It disables and stops the shipment timer and holds the sync's run lock
-throughout, so no sync can migrate the restored database, and it disables
+up. It then takes the sync's run lock, before it records or changes a
+timer, and holds it to the end: a sync, a shipping digest, a restore, an
+upgrade or another rollback holding it stops the block with nothing
+changed. It disables and stops the shipment timer, so no sync can migrate
+the restored database, and it disables
 and stops the backup timer and waits for a backup in progress, so none has
 the database open while it is swapped (disabled, not only stopped: both
 timers are `Persistent=true`, so were the Pi to reboot part-way, a stopped
@@ -502,6 +510,13 @@ old wrappers are in place:
           configs+=("$file")
         fi
       done
+      # Hold the sync's run lock (the wrapper's) from before the timers are
+      # recorded or changed to the end, so no sync can start until the block
+      # is done, and no restore, upgrade or other rollback records or
+      # changes the timers meanwhile.
+      mkdir -p ~/.local/state/ibp-shipment-sync
+      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
+      flock -n 9 || { echo "NOT ROLLED BACK: a shipment sync, a shipping digest, a restore, an upgrade or another rollback holds the sync's run lock; this attempt changed nothing; wait for it to finish and run this block again"; exit 1; }
       # No sync may start on the new image and migrate the restored database,
       # and no backup may have the database open while it is swapped, not
       # even after a reboot. The backup timer's state (enabled, running) is
@@ -526,9 +541,10 @@ old wrappers are in place:
         fi
       fi
       sudo systemctl disable --now ibp-shipment-sync.timer ibp-backup.timer
-      # Wait for a sync or a backup already running: the services (a running
-      # oneshot is "activating") and any one-off backend container (an older
-      # wrapper's has no label of its own). Each query must succeed: a failed
+      # Wait for a backup already running, or a sync the lock doesn't cover:
+      # the services (a running oneshot is "activating") and any one-off
+      # backend container (an older wrapper takes no lock, and its container
+      # has no label of its own). Each query must succeed: a failed
       # one stops the block instead of reading as "nothing running".
       while :; do
         state=$(systemctl show -p ActiveState --value ibp-shipment-sync.service)
@@ -539,11 +555,6 @@ old wrappers are in place:
         if [ -z "$running" ]; then break; fi
         sleep 5
       done
-      # Hold the sync's run lock (the wrapper's) for the rest of the block, so
-      # no sync can start until it is done.
-      mkdir -p ~/.local/state/ibp-shipment-sync
-      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
-      flock -n 9 || { echo "NOT ROLLED BACK: a shipment sync holds its run lock; the database and .env are unchanged, the timers stay disabled; wait for it to finish and run this block again"; exit 1; }
       # The containers must be stopped.
       docker compose down || { echo "NOT ROLLED BACK: the containers did not all stop; the database and .env are unchanged, the timers stay disabled; run this block again"; exit 1; }
       # Stage the new files beside the live ones, and a new directory for
