@@ -73,14 +73,17 @@ def by_id(monkeypatch):
 def by_name(monkeypatch):
     """Fake provider name query.
 
-    Set ``.responses`` / ``.errors`` / ``.incomplete``, see ``.calls``.
+    Set ``.responses`` / ``.errors`` / ``.incomplete``, see ``.calls`` and
+    ``.asked`` (the sorted jurisdictions each call asked).
     """
 
-    async def query(first, last, timeout):
+    async def query(first, last, timeout, jurisdictions=None):
         query.calls.append((first, last))
+        query.asked.append(sorted(jurisdictions or providers.base.PROVIDERS))
         return providers.Results(query.responses, query.errors, query.incomplete)
 
     query.calls, query.responses, query.errors, query.incomplete = [], [], [], []
+    query.asked = []
     monkeypatch.setattr(providers, "query_by_name", query)
     return query
 
