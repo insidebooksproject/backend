@@ -51,7 +51,8 @@ it from scratch, do so on a machine with a browser and copy the file over:
 Run everything here on ibp-server as `jstarr`, not with `sudo` or as root:
 the restore block takes the sync's run lock in your home and installs the
 restored file owned by you, the container's user (it stops, changing
-nothing, if you aren't the owner of `/srv/ibp/data`).
+nothing, if you aren't the owner of `/srv/ibp/data`). Run one restore at a
+time, and no upgrade or rollback meanwhile.
 
 Fetch and check the backup first; this touches nothing live. The backups'
 names give the Pi's local date and time they were taken:
@@ -81,58 +82,44 @@ first failed step. For a backup on the Pi instead of Drive, replace the
       sqlite3 data.db "PRAGMA integrity_check;"   # must print: ok
     )
 
-Then swap it in with the block below. It copies `~/restore/data.db` to a
-file of its own for this attempt (`~/restore/data-<time>-<pid>.db`), so
-fetching another backup meanwhile can't change what it installs, and
-checks that copy again before it stops anything: `integrity_check` must print
-`ok`, and it must have IBP's core tables, as `ibp-backup` checks each
-backup (an empty database passes `integrity_check`, and the backend would
-start on it with a fresh schema). It takes the sync's run lock (see
-[`scripts/shipment-sync/`](../shipment-sync/README.md)) before it stops
-anything, and holds it to the end, until the timers are back: a sync, a
-shipping digest, an upgrade, a rollback or another restore holding it
-stops the block with nothing changed. A sync the shipment timer starts at
-once, as it is put back, for a 07:30 run missed during the restore finds
-the lock still held and is skipped (status 75, not a failure to systemd,
-but it sends Healthchecks no ping, so the check goes late if nothing runs
-by its grace time): the next day's run catches up, or catch up once the
-block is done with `sudo systemctl start ibp-shipment-sync.service`. Start
-the service rather than run the wrapper in your shell: the service has
-the deployed environment, while your shell may have `IBP_TAG` exported
-(an upgrade accepts one naming its new tag), which compose would take over
-`.env`'s and so run, and migrate the restored database with, another
-release's image. Two timers start jobs that open the database: the shipment sync
-(daily 07:30, which also migrates it on start) and this backup (Mon & Fri
-13:00). The block disables and stops both (`disable --now`: both are
-`Persistent=true`, so a timer only stopped would start a missed run as soon
-as the Pi boots, were it to reboot part-way), and waits for a run in
-progress, so no job opens the database while it is swapped: the label
-refund job and the error digest never open it. Close any `sqlite3` shell
-you have open on it, and don't run `ibp-backup` by hand meanwhile: neither
-is stopped by the block. The live database is kept, with its SQLite side
-files, in a new `data/before-restore-…` directory; keep it until the
-restore is verified, then delete `~/restore`, whose copies of the
-database each attempt leaves. The side files (`data.db-wal`, `-shm`) belong to the
-live database: left beside the restored one, SQLite would apply that WAL to
-it and corrupt it.
+Then swap it in with the block below. Before it stops anything, it checks
+`~/restore/data.db` again: `integrity_check` must print `ok`, and it must
+have IBP's core tables, as `ibp-backup` checks each backup (an empty
+database passes `integrity_check`, and the backend would start on it with
+a fresh schema). It then takes the sync's run lock (see
+[`scripts/shipment-sync/`](../shipment-sync/README.md)) and holds it until
+the backend answers on the restored database: a sync or a shipping digest
+holding it stops the block with nothing changed. Two timers start jobs
+that open the database: the shipment sync (daily 07:30, which also
+migrates it on start) and this backup (Mon & Fri 13:00). The block
+disables and stops both (`disable --now`: both are `Persistent=true`, so a
+timer only stopped would start a missed run as soon as the Pi boots, were
+it to reboot part-way), and waits for a run in progress, so no job opens
+the database while it is swapped: the label refund job and the error
+digest never open it. Close any `sqlite3` shell you have open on it, and
+don't run `ibp-backup` by hand meanwhile. The live database is kept, with
+its SQLite side files, in a new `data/before-restore-…` directory; keep it
+until the restore is verified. The side files (`data.db-wal`, `-shm`)
+belong to the live database: left beside the restored one, SQLite would
+apply that WAL to it and corrupt it.
 
 The block records each timer's state (enabled, running) once, in
 `/srv/ibp/.timers-before-restore`, and puts both back that way at the end,
-once the backend answers on the restored database. If it stops before the
+once the backend answers on the restored database and the lock is free (a
+sync run missed meanwhile then runs). If it stops before the
 live database was moved, it starts the backend and puts the timers back on
-the live database. The marker `data/.restore-in-progress` names the live
-database's directory until a run ends restored: once the live `data.db` is
-there, a block that stops leaves the timers disabled, never starts the
+the live database. Once the live database is moved, the marker
+`data/.restore-in-progress` names its directory until a run ends restored:
+a block that stops then leaves the timers disabled, never starts the
 backend on what is left in `data/`, and says where the live database is.
 Fix the failed step and run the block again: it finishes moving the live
 database's files to that same directory, and moves a restored copy an
 earlier attempt left in `data/` to a `data/failed-restore-…` directory,
-named in `data/.failed-restore-in-progress` until all its files are there,
-so an attempt stopped part-way through that move is finished into the same
-directory. If you give up on a restore and put things right by hand
-instead, put the timers back as `.timers-before-restore` records them
-(`sudo systemctl enable` the enabled ones, `start` the active ones), and
-delete its three records, `/srv/ibp/.timers-before-restore`,
+named in `data/.failed-restore-in-progress` until all its files are there.
+If you give up on a restore and put things right by hand instead, put the
+timers back as `.timers-before-restore` records them (`sudo systemctl
+enable` the enabled ones, `start` the active ones), and delete its three
+records, `/srv/ibp/.timers-before-restore`,
 `/srv/ibp/data/.restore-in-progress` and
 `/srv/ibp/data/.failed-restore-in-progress`, or the next restore takes them
 for its own.
@@ -144,38 +131,28 @@ for its own.
       # Checked before anything is stopped: who runs the block, and the
       # backup it swaps in.
       [ "$(id -u)" = "$(stat -c %u data)" ] || { echo "NOT RESTORED: run this block as the owner of /srv/ibp/data (jstarr), not as root; nothing was changed" >&2; exit 1; }
-      fetched=~/restore/data.db
-      [ -s "$fetched" ] || { echo "NOT RESTORED: $fetched is missing or empty; fetch and check the backup first; nothing was changed" >&2; exit 1; }
-      # This attempt's own copy, checked here and installed later: a fetch
-      # or copy-back that replaces ~/restore/data.db while this block waits
-      # can't change what it installs.
-      restored=~/restore/data-$EPOCHSECONDS-$$.db
-      cp "$fetched" "$restored"
+      restored=~/restore/data.db
+      [ -s "$restored" ] || { echo "NOT RESTORED: $restored is missing or empty; fetch and check the backup first; nothing was changed" >&2; exit 1; }
       check=$(sqlite3 "$restored" 'PRAGMA integrity_check;') || check="failed"
-      [ "$check" = ok ] || { echo "NOT RESTORED: $fetched failed its integrity check; nothing was changed; fetch another backup" >&2; exit 1; }
+      [ "$check" = ok ] || { echo "NOT RESTORED: $restored failed its integrity check; nothing was changed; fetch another backup" >&2; exit 1; }
       # ibp-backup's check: tables both the legacy and the new schema have.
       tables=$(sqlite3 "$restored" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('inmates', 'requests', 'units', 'comments', 'lookups');") || tables="failed"
-      [ "$tables" = 5 ] || { echo "NOT RESTORED: $fetched has $tables of IBP's 5 core tables; nothing was changed; fetch another backup" >&2; exit 1; }
+      [ "$tables" = 5 ] || { echo "NOT RESTORED: $restored has $tables of IBP's 5 core tables; nothing was changed; fetch another backup" >&2; exit 1; }
+      # Hold the sync's run lock (the wrapper's) until the backend answers
+      # on the restored database, so no sync, not even one started by hand,
+      # opens it meanwhile.
+      mkdir -p ~/.local/state/ibp-shipment-sync
+      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
+      flock -n 9 || { echo "NOT RESTORED: a shipment sync or a shipping digest holds the sync's run lock; this attempt changed nothing; wait for it to finish and run this block again" >&2; exit 1; }
       was=.timers-before-restore
       marker=data/.restore-in-progress
       moving=data/.failed-restore-in-progress
-      locked=no
       finish() {
         status=$?
+        exec 9>&-    # free the lock, so a sync the timer missed can run
         live=""
         if [ -s "$marker" ]; then read -r live < "$marker"; fi
-        moved=no
-        if [ -n "$live" ] && [ -e "$live/data.db" ]; then moved=yes; fi
-        if [ "$locked" = no ]; then
-          # The lock is another's: this run stopped, disabled and moved
-          # nothing, and leaves what that run holds alone.
-          if [ "$moved" = yes ]; then echo "NOT RESTORED: the live database is in /srv/ibp/$live (keep it), moved there by a restore that hasn't finished" >&2; fi
-          return 0
-        fi
-        # The lock is held until the block exits, past putting the timers
-        # back: no other restore, rollback or upgrade can record or change
-        # them before this one is done with them.
-        if [ "$status" -ne 0 ] && [ "$moved" = yes ]; then
+        if [ "$status" -ne 0 ] && [ -n "$live" ] && [ -e "$live/data.db" ]; then
           echo "NOT RESTORED: the live database is in /srv/ibp/$live (keep it); the backend may be down and the timers stay disabled; see docker compose logs --tail 50 ibp-backend, fix the failed step and run this block again, or put the live database back (see the README)" >&2
           return 0
         fi
@@ -195,13 +172,6 @@ for its own.
         rm -f "$was"
       }
       trap finish EXIT
-      # Hold the sync's run lock (the wrapper's) from before anything is
-      # stopped to the end, so no sync, not even one started by hand, can
-      # start until the block is done, and a second restore changes nothing.
-      mkdir -p ~/.local/state/ibp-shipment-sync
-      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
-      flock -n 9 || { echo "NOT RESTORED: a shipment sync, a shipping digest, an upgrade, a rollback or another restore holds the sync's run lock; nothing was changed; wait for it to finish and run this block again" >&2; exit 1; }
-      locked=yes
       # The timers' states, kept once: a re-run after a failure (which left
       # them disabled) still puts them back at the end.
       if [ ! -e "$was" ]; then
@@ -290,20 +260,12 @@ again. The marker still names it, so the restored copy goes to a
 moving the live database, some of its side files are still in `data/`
 (which then has no `data.db`): the block moves them to the live database
 first, since a copy of `data.db` without its `-wal` lacks the writes the
-WAL holds. It holds the sync's run lock while it does, so it stops with
-nothing changed while a restore runs.
+WAL holds.
 
     (
       set -Eeuo pipefail
       trap 'echo "NOT COPIED: the step above failed; ~/restore/data.db is not the live database" >&2' ERR
       cd /srv/ibp
-      # The sync's run lock, as the restore block takes it: no restore may
-      # be moving these same files while this block does. The marker is
-      # read only once it is held: a restore that finished meanwhile has
-      # removed it, and its live database is no longer the one to put back.
-      mkdir -p ~/.local/state/ibp-shipment-sync
-      exec 9>>~/.local/state/ibp-shipment-sync/run.lock
-      flock -n 9 || { echo "NOT COPIED: a restore, a rollback, an upgrade, a sync or a shipping digest holds the sync's run lock; nothing was changed; wait for it to finish and run this block again" >&2; exit 1; }
       live=""
       if [ -s data/.restore-in-progress ]; then read -r live < data/.restore-in-progress; fi
       [ -n "$live" ] && [ -e "$live/data.db" ] || { echo "NOT COPIED: data/.restore-in-progress names no directory holding the live data.db (no restore is stopped part-way); nothing was changed" >&2; exit 1; }

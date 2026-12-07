@@ -421,19 +421,15 @@ def test_rollback_stopped_mid_swap_keeps_the_database_with_its_wal(tmp_path):
 
 
 def test_rollback_holds_the_sync_lock_through_the_switch(tmp_path):
-    """A stand-in sync trying the run lock while the timers are recorded and
-    disabled, the database and tag switched and the backup timer put back
-    is refused; the block also fails clearly, having recorded and changed
-    no timer, if a sync (or a restore, or an upgrade) holds it."""
+    """A stand-in sync trying the run lock while the timers are disabled and
+    the database and tag switched is refused; the block also fails clearly,
+    having recorded and changed no timer, if a sync holds it."""
     root = sandbox(tmp_path)
     for probe in (
-        "systemctl show -p UnitFileState --value ibp-backup.timer",
         "systemctl disable --now",
         "mv data/data.db",
         "mv .env.restoring",
         "docker compose up",
-        "systemctl enable ibp-backup.timer",
-        "rm -f .backup-timer-before-rollback",
     ):
         (root.parent / "probe").unlink(missing_ok=True)
         result = run_block(
@@ -542,35 +538,6 @@ def test_rollback_restores_the_backup_its_upgrade_pinned(tmp_path):
     )
 
 
-def test_rollback_stops_if_an_upgrade_pins_a_newer_backup_meanwhile(tmp_path):
-    """The reported case: an upgrade run again before its switch pins a
-    newer backup and releases the lock while the rollback checks the one it
-    read. Once it has the lock, the rollback sees the record changed and
-    stops with nothing changed, rather than install the stale backup."""
-    root = sandbox(tmp_path)
-    srv = root / "srv" / "ibp"
-    newer = root / "home" / "backups" / "ibp-pinned" / "before-X-newer.db.zst"
-    newer.parent.mkdir()
-    newer.write_text("the newer pin\n")
-    # The upgrade's re-run writes its record just before the lock is free.
-    meanwhile = (
-        f"flock() {{ printf '%s\\n' {newer} > /srv/ibp/.backup-before-X; "
-        'step flock "$@" && command flock "$@"; }\n'
-    )
-    result = run_block(root, meanwhile + rollback_block())
-    assert result.status != 0
-    assert "NOT ROLLED BACK: .backup-before-X changed" in result.output
-    assert "nothing was changed" in result.output
-    assert result.steps[-1] == "flock -n 9"
-    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
-    assert (srv / "data" / "data.db").read_text() == "live database\n"
-    assert not (srv / ".backup-timer-before-rollback").exists()
-    # Run again, it rolls back to the newer pin.
-    again = run_block(root, rollback_block())
-    assert again.status == 0, again.output
-    assert (srv / "data" / "data.db").read_text() == "the newer pin\n"
-
-
 @pytest.mark.parametrize("broken", ["no record", "empty record", "no file", "empty"])
 def test_rollback_without_its_pinned_backup_changes_nothing(tmp_path, broken):
     """No record of the pinned backup, or one naming a missing or empty
@@ -641,15 +608,11 @@ def test_rollback_refuses_to_run_as_another_user(tmp_path):
     assert result.steps == ["cd /srv/ibp"]
 
 
-# Each block with the steps that must come after its drain. The rollback and
-# the upgrade take the lock before they touch a timer, so before the drain.
+# Each block with the steps that must come after its drain. The rollback
+# takes the lock before it touches a timer, so before the drain.
 DRAINING = [
     pytest.param(rollback_block, ("compose down",), id="rollback"),
-    pytest.param(
-        upgrade_block,
-        ("systemctl start ibp-backup.service", "mv .env.next"),
-        id="upgrade",
-    ),
+    pytest.param(upgrade_block, ("flock", "mv .env.next"), id="upgrade"),
     *(
         pytest.param(
             lambda readme=readme: pre_upgrade_block(readme),
@@ -812,9 +775,9 @@ def test_upgrade_switches_only_after_a_backup(tmp_path, edited, shell, owner):
     install = f"install -d -o {owner} -m 0750 /srv/ibp/logs"
     steps = result.steps
     order = [
-        "flock -n 9",
         "nano .env.next-X",
         DISABLE,
+        "flock -n 9",
         "systemctl start ibp-backup.service",
         "mkdir -p /home/backups/ibp-pinned",
         install,
@@ -837,42 +800,9 @@ def test_upgrade_switches_only_after_a_backup(tmp_path, edited, shell, owner):
     assert f"Backup for a rollback: {pinned}" in result.output
 
 
-def test_upgrade_takes_the_lock_before_it_touches_the_timer(tmp_path):
-    """The reported case for the rollback, which the upgrade shared: a
-    restore (or rollback) holding the lock has disabled the timers, so an
-    upgrade recording the timer then would keep "disabled" as the state to
-    put back. The upgrade takes the lock first: held, it stops having
-    recorded and changed nothing; free, it holds it while it records and
-    disables the timer."""
-    held = fresh_upgrade(tmp_path, "held")
-    (held / "home" / LOCK).parent.mkdir(parents=True)
-    locker = subprocess.Popen(  # pylint: disable=consider-using-with
-        ["flock", str(held / "home" / LOCK), "sleep", "5"]
-    )
-    try:
-        subprocess.run(["sleep", "0.2"], check=True)
-        result = run_block(held, upgrade_block())
-    finally:
-        locker.kill()
-        locker.wait()
-    assert result.status != 0
-    assert "holds the sync's run lock; wait for it to finish" in result.output
-    assert "nothing has changed" in result.output
-    assert result.steps[-1] == "flock -n 9"
-    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
-    # Not even the copy of .env is opened: another upgrade holding the lock
-    # may have checked it and be about to swap it in.
-    assert not [s for s in result.steps if s.startswith(("nano", "cp"))]
-    for name in (".shipment-timer-before-X", ".env.next-X", ".env.pre-X"):
-        assert not (held / "srv" / "ibp" / name).exists(), name
-    assert (held / UPGRADE_ENV).read_text() == "IBP_TAG=v1.0.0\n"
-    for probe in ("systemctl show -p UnitFileState", DISABLE):
-        name = probe.replace(" ", "_")
-        run_block(fresh_upgrade(tmp_path, name), upgrade_block(), env={"PROBE": probe})
-        assert (tmp_path / name / "probe").read_text() == "refused\n", probe
-
-
-@pytest.mark.parametrize("step", [DISABLE, "systemctl start ibp-backup.service"])
+@pytest.mark.parametrize(
+    "step", [DISABLE, "flock -n 9", "systemctl start ibp-backup.service"]
+)
 def test_upgrade_stopped_before_the_switch_leaves_the_running_version(tmp_path, step):
     """A failed backup (or drain, or lock) leaves .env naming the running
     version, so a reboot runs the old image, and the log owner untouched;
@@ -1184,7 +1114,7 @@ def test_restore_swaps_the_database_and_starts_the_timers_once_healthy(tmp_path)
         "docker compose stop ibp-backend",
         "mv data/data.db data/before-restore-UNIQUE/data.db",
         "mv data/data.db-wal data/before-restore-UNIQUE/data.db-wal",
-        "install -m 0644 /home/restore/data-UNIQUE.db data/data.db",
+        "install -m 0644 /home/restore/data.db data/data.db",
         "docker compose start",
         RESTORE_HEALTH,
         ENABLE_TIMERS,
@@ -1310,13 +1240,18 @@ def test_restore_never_starts_the_backend_once_an_attempt_moved_the_database(
     tmp_path,
 ):
     """The reported case: an attempt stops after moving data.db but not its
-    -wal, and the next stops before moving anything (a sync holds the lock):
-    the backend must not start on a data/ without the live database."""
+    -wal, and the next stops before moving anything (the backend didn't
+    stop): the backend must not start on a data/ without the live
+    database."""
     clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
-    root = restore_sandbox(tmp_path, "run")
     wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
+    # The same two attempts, the second run through, to number its steps.
+    reference = restore_sandbox(tmp_path, "reference")
+    run_restore(reference, wal)
+    steps = run_restore(reference).steps
+    root = restore_sandbox(tmp_path, "run")
     assert run_restore(root, wal).status != 0
-    again = run_restore(root, clean.index("flock -n 9") + 1)
+    again = run_restore(root, steps.index("docker compose stop ibp-backend") + 1)
     assert again.status != 0
     assert "docker compose start" not in again.steps
     assert not [s for s in again.steps if s.startswith("systemctl start")]
@@ -1347,9 +1282,8 @@ def test_restore_puts_the_live_database_back_by_restoring_it(tmp_path):
 
 def test_restore_holds_the_sync_lock_through_the_swap(tmp_path):
     """A stand-in sync trying the run lock while the database is swapped and
-    the backend starts is refused. A sync (or another restore) holding it
-    stops the block before it stops, disables or starts anything: a second
-    restore must not start the backend while the first swaps the database."""
+    the backend starts is refused. A sync holding it stops the block before
+    it stops, disables or starts anything."""
     for probe in ("mv data/data.db", "install -m 0644", "docker compose start"):
         name = probe.replace(" ", "_")
         result = run_restore(restore_sandbox(tmp_path, name), env={"PROBE": probe})
@@ -1368,44 +1302,22 @@ def test_restore_holds_the_sync_lock_through_the_swap(tmp_path):
         locker.kill()
         locker.wait()
     assert result.status != 0
-    assert "holds the sync's run lock; nothing was changed" in result.output
+    assert "holds the sync's run lock; this attempt changed nothing" in result.output
     assert result.steps[-1] == "flock -n 9"
     assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
     assert not (held / "srv" / "ibp" / ".timers-before-restore").exists()
     assert (held / "srv" / "ibp" / "data" / "data.db").read_text() == "live database\n"
 
 
-def test_restore_installs_the_copy_it_checked(tmp_path):
-    """The reported case: another fetch (or a copy-back) replaces
-    ~/restore/data.db while the block waits for a job to drain. The block
-    installs the copy it checked, not the replacement."""
-    replace = (
-        "docker() {\n"
-        '  step docker "$@" || return 1\n'
-        '  if [ "$1" = ps ]; then printf \'%s\' "${CONTAINERS:-}"; fi\n'
-        '  if [ "$*" = "compose stop ibp-backend" ]; then\n'
-        "    printf 'another backup\\n' > \"$HOME/restore/data.db\"\n"
-        "  fi\n"
-        "}\n"
-    )
-    root = restore_sandbox(tmp_path, "run")
-    result = run_block(root, replace + restore_block(), env=TIMERS_ACTIVE)
-    assert result.status == 0, result.output
-    data = root / "srv" / "ibp" / "data"
-    assert (data / "data.db").read_text() == "restored database\n"
-
-
-def test_restore_holds_the_sync_lock_until_the_timers_are_back(tmp_path):
-    """The reported case: a second restore taking the lock as the first
-    enables the timers could disable them, then have the first start them
-    during its swap and delete the record it relies on. The lock is held
-    until the timers and their record are dealt with."""
-    for probe in (ENABLE_TIMERS, START_TIMERS, RM_TIMERS):
+def test_restore_frees_the_lock_before_putting_the_timers_back(tmp_path):
+    """A sync the shipment timer starts as it is put back (a run missed
+    during the restore) gets the lock and runs, rather than being skipped."""
+    for probe in (ENABLE_TIMERS, START_TIMERS):
         name = probe.replace(" ", "_")
         result = run_restore(restore_sandbox(tmp_path, name), env={"PROBE": probe})
         assert result.status == 0, result.output
         tries = (tmp_path / name / "probe").read_text().split()
-        assert tries == ["refused"], probe
+        assert tries == ["acquired"], probe
 
 
 @pytest.mark.parametrize("tables", ["0", "4", ""])
@@ -1519,59 +1431,12 @@ def test_copy_back_reunites_the_live_database_with_its_wal_first(tmp_path):
     assert (live / "data.db-wal").read_text() == "live wal\n"
 
 
-def test_copy_back_refuses_while_the_lock_is_held(tmp_path):
-    """The reported case: a copy-back moving the live database's side files
-    while a restore moves them too. Holding the sync's run lock, a restore
-    (or anything else) stops it before it moves or copies anything."""
-    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
-    root = restore_sandbox(tmp_path, "run")
-    wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
-    assert run_restore(root, wal).status != 0
-    lock = root / "home" / LOCK
-    locker = subprocess.Popen(  # pylint: disable=consider-using-with
-        ["flock", str(lock), "sleep", "5"]
-    )
-    try:
-        subprocess.run(["sleep", "0.2"], check=True)
-        result = run_block(root, copy_back_block())
-    finally:
-        locker.kill()
-        locker.wait()
-    assert result.status != 0
-    assert "holds the sync's run lock; nothing was changed" in result.output
-    assert result.steps[-1] == "flock -n 9"
-    data = root / "srv" / "ibp" / "data"
-    assert (data / "data.db-wal").read_text() == "live wal\n"
-    assert (root / "home" / "restore" / "data.db").read_text() == "restored database\n"
-
-
 def test_copy_back_needs_the_restore_marker(tmp_path):
     """Without a restore in progress it changes nothing."""
     root = restore_sandbox(tmp_path, "run")
     result = run_block(root, copy_back_block())
     assert result.status != 0 and "NOT COPIED" in result.output
-    assert result.steps[-1] == "flock -n 9"
-    assert (root / "home" / "restore" / "data.db").read_text() == "restored database\n"
-
-
-def test_copy_back_reads_the_marker_only_under_the_lock(tmp_path):
-    """The reported case: a restore run again finishes, removing its marker,
-    while the copy-back waits to take the lock. Reading the marker only once
-    it holds the lock, the copy-back sees no restore stopped part-way and
-    copies nothing, so the next restore can't undo the finished one."""
-    clean = run_restore(restore_sandbox(tmp_path, "clean")).steps
-    root = restore_sandbox(tmp_path, "run")
-    wal = next(n for n, step in enumerate(clean) if "data.db-wal" in step) + 1
-    assert run_restore(root, wal).status != 0
-    # The retry finishes just before the copy-back gets the lock.
-    meanwhile = (
-        "flock() { command rm -f /srv/ibp/data/.restore-in-progress; "
-        'step flock "$@" && command flock "$@"; }\n'
-    )
-    result = run_block(root, meanwhile + copy_back_block())
-    assert result.status != 0
-    assert "NOT COPIED: data/.restore-in-progress names no directory" in result.output
-    assert not [s for s in result.steps if s.startswith(("mv", "rm", "sqlite3"))]
+    assert result.steps == ["cd /srv/ibp"]
     assert (root / "home" / "restore" / "data.db").read_text() == "restored database\n"
 
 
@@ -1687,17 +1552,18 @@ def test_rollback_refuses_an_empty_kept_config(tmp_path):
 
 def test_quick_rollback_puts_back_env_and_configs_and_starts_the_old_version(tmp_path):
     """Without a migration: the kept configs and .env go back, then the old
-    version starts under the sync's run lock."""
+    version starts."""
     root = config_sandbox(tmp_path, "run")
     srv = root / "srv" / "ibp"
-    probe = run_block(root, quick_rollback_block(), env={"PROBE": "docker compose up"})
-    assert probe.status == 0, probe.output
-    assert (tmp_path / "run" / "probe").read_text() == "refused\n"
+    result = run_block(root, quick_rollback_block())
+    assert result.status == 0, result.output
     assert (srv / ".env").read_text() == "IBP_TAG=v0.9.0\n"
     assert (srv / "compose.yaml").read_text() == "old compose.yaml\n"
     assert (srv / "data" / "data.db").read_text() == "live database\n"
-    steps = probe.steps
-    assert steps.index("flock -n 9") < steps.index("cp -p .env.pre-X .env")
+    steps = result.steps
+    assert steps.index("cp -p compose.yaml.pre-X compose.yaml") < steps.index(
+        "docker compose up -d --wait"
+    )
     assert steps.index("cp -p .env.pre-X .env") < steps.index(
         "docker compose up -d --wait"
     )
@@ -1724,23 +1590,3 @@ def test_quick_rollback_never_starts_the_backend_without_the_live_database(
     assert not [s for s in result.steps if s.startswith(("cp", "docker"))]
     assert (root / "srv" / "ibp" / ".env").read_text() == "IBP_TAG=v1.0.0\n"
     assert not (data / "data.db").exists()
-
-
-def test_quick_rollback_waits_for_a_restore_holding_the_lock(tmp_path):
-    """A restore (or anything else) holding the lock stops it before it
-    changes a file or starts a container."""
-    root = sandbox(tmp_path)
-    (root / "home" / LOCK).parent.mkdir(parents=True)
-    locker = subprocess.Popen(  # pylint: disable=consider-using-with
-        ["flock", str(root / "home" / LOCK), "sleep", "5"]
-    )
-    try:
-        subprocess.run(["sleep", "0.2"], check=True)
-        result = run_block(root, quick_rollback_block())
-    finally:
-        locker.kill()
-        locker.wait()
-    assert result.status != 0
-    assert "holds the sync's run lock; nothing was changed" in result.output
-    assert result.steps[-1] == "flock -n 9"
-    assert (root / "srv" / "ibp" / ".env").read_text() == "IBP_TAG=v1.0.0\n"
