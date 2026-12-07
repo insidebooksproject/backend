@@ -534,6 +534,32 @@ def test_rollback_restores_the_backup_its_upgrade_pinned(tmp_path):
     )
 
 
+def test_rollback_stops_if_an_upgrade_pins_a_newer_backup_meanwhile(tmp_path):
+    """The reported case: an upgrade run again before its switch pins a
+    newer backup and releases the lock while the rollback checks the one it
+    read. Once it has the lock, the rollback sees the record changed and
+    stops with nothing changed, rather than install the stale backup."""
+    root = sandbox(tmp_path)
+    srv = root / "srv" / "ibp"
+    newer = root / "home" / "backups" / "ibp-pinned" / "before-X-newer.db.zst"
+    newer.parent.mkdir()
+    newer.write_text("the newer pin\n")
+    # The upgrade's re-run writes its record just before the lock is free.
+    meanwhile = f'flock() {{ printf \'%s\\n\' {newer} > /srv/ibp/.backup-before-X; step flock "$@" && command flock "$@"; }}\n'
+    result = run_block(root, meanwhile + rollback_block())
+    assert result.status != 0
+    assert "NOT ROLLED BACK: .backup-before-X changed" in result.output
+    assert "nothing was changed" in result.output
+    assert result.steps[-1] == "flock -n 9"
+    assert not [s for s in result.steps if s.startswith(("systemctl", "docker"))]
+    assert (srv / "data" / "data.db").read_text() == "live database\n"
+    assert not (srv / ".backup-timer-before-rollback").exists()
+    # Run again, it rolls back to the newer pin.
+    again = run_block(root, rollback_block())
+    assert again.status == 0, again.output
+    assert (srv / "data" / "data.db").read_text() == "the newer pin\n"
+
+
 @pytest.mark.parametrize("broken", ["no record", "empty record", "no file", "empty"])
 def test_rollback_without_its_pinned_backup_changes_nothing(tmp_path, broken):
     """No record of the pinned backup, or one naming a missing or empty

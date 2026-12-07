@@ -465,7 +465,8 @@ files, which must not stay beside the restored database, in a new
 up. It then takes the sync's run lock, before it records or changes a
 timer, and holds it to the end: a sync, a shipping digest, a restore, an
 upgrade or another rollback holding it stops the block with nothing
-changed. It disables and stops the shipment timer, so no sync can migrate
+changed, and so does a record that names another backup by then (an
+upgrade run again meanwhile pinned a newer one). It disables and stops the shipment timer, so no sync can migrate
 the restored database, and it disables
 and stops the backup timer and waits for a backup in progress, so none has
 the database open while it is swapped (disabled, not only stopped: both
@@ -534,6 +535,11 @@ old wrappers are in place:
       mkdir -p ~/.local/state/ibp-shipment-sync
       exec 9>>~/.local/state/ibp-shipment-sync/run.lock
       flock -n 9 || { echo "NOT ROLLED BACK: a shipment sync, a shipping digest, a restore, an upgrade or another rollback holds the sync's run lock; this attempt changed nothing; wait for it to finish and run this block again"; exit 1; }
+      # An upgrade run again before its switch pins a newer backup: if one
+      # did while this block checked the backup it read, that one is stale.
+      current=""
+      if [ -s "$pin" ]; then read -r current < "$pin"; fi
+      [ "$current" = "$pinned" ] || { echo "NOT ROLLED BACK: $pin changed (from $pinned to ${current:-nothing}) while this block checked the backup; an upgrade ran meanwhile; nothing was changed; find out what it did before running this block again"; exit 1; }
       # No sync may start on the new image and migrate the restored database,
       # and no backup may have the database open while it is swapped, not
       # even after a reboot. The backup timer's state (enabled, running) is
