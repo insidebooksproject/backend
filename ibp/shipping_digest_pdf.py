@@ -8,8 +8,11 @@ PDF shows exactly the figures the session checked.
 
 Every figure is copied from the document as it is: the digest has already
 rounded and formatted it, so nothing here adds, divides or rounds a value
-of the month (only the ``not_counted`` postage, kept in cents, is written
-out in dollars). A ``null`` figure (its divisor was 0) is written ``n/a``.
+of the month. A ``null`` figure (its divisor was 0) is written ``n/a``.
+The PDF shows less than the document holds: Beki and Janis asked for a
+digest simple enough to present to the collective (2026-12-07), so it
+leaves out the shipping sessions, the mixed count of boxes and individual
+packages, and what the figures leave out.
 The output is deterministic (ReportLab's invariant mode): the same document
 always gives the same bytes.
 
@@ -44,7 +47,6 @@ from reportlab.platypus import (  # type: ignore[import]
     TableStyle,
 )
 
-from .shipping_amounts import rounded
 from .shipping_digest import SCHEMA
 
 OK = 0
@@ -158,16 +160,6 @@ def date_range(first: str, last: str) -> str:
     if start.year == end.year:
         return f"{start:%B} {start.day} to {long_date(last)}"
     return f"{long_date(first)} to {long_date(last)}"
-
-
-def count(number: int, noun: str) -> str:
-    """``1 mailing``, ``1,234 mailings``."""
-    return f"{number:,} {noun}{'' if number == 1 else 's'}"
-
-
-def figure(value: Optional[str]) -> str:
-    """A figure as it is, ``n/a`` if it has none."""
-    return "n/a" if value is None else value
 
 
 def pounds(value: Optional[str]) -> str:
@@ -312,53 +304,17 @@ def facts(rows: list[tuple[str, str]]) -> Table:
 
 
 def everything(digest: dict[str, Any]) -> list[Flowable]:
-    """Everything mailed, and the shipping sessions."""
+    """Everything mailed: weight and postage (no count: it would add boxes
+    to individual packages)."""
     mailed = digest["mailed"]
-    sessions = mailed["shipping_sessions"]
     totals = facts(
         [
-            ("Mailings (boxes and individual packages)", f"{mailed['packages']:,}"),
             ("Weight", pounds(mailed["weight_lb"])),
             ("Postage", dollars(mailed["postage"])),
             ("Postage per pound", dollars(mailed["postage_per_lb"])),
         ]
     )
-
-    def row(name: str, part: dict[str, Any]) -> list[str]:
-        if part["count"] == 0:
-            return [name, "0", "", "", ""]
-        return [
-            name,
-            f"{part['count']:,}",
-            figure(part["avg_packages"]),
-            pounds(part["avg_lb"]),
-            dollars(part["avg_postage"]),
-        ]
-
-    sessions_table = table(
-        [
-            row("Large sessions", sessions["large"]),
-            row("Smaller sessions", sessions["smaller"]),
-            row("All sessions", sessions),
-        ],
-        ["", "Sessions", "Mailings each", "Weight each", "Postage each"],
-        total=True,
-    )
-    return section(
-        "Everything we mailed",
-        totals,
-        KeepTogether(
-            [
-                para(
-                    "Shipping sessions: a large session is a day we mailed "
-                    "TDCJ boxes; a smaller session is any other day we "
-                    "mailed something.",
-                    "explain",
-                ),
-                sessions_table,
-            ]
-        ),
-    )
+    return section("Everything we mailed", totals)
 
 
 def tdcj(digest: dict[str, Any]) -> list[Flowable]:
@@ -367,16 +323,11 @@ def tdcj(digest: dict[str, Any]) -> list[Flowable]:
     individual, boxes, unsorted = line["individual"], line["boxes"], line["unsorted"]
     totals = facts(
         [
-            ("Mailings (boxes and individual packages)", f"{line['packages']:,}"),
             ("Weight", pounds(line["weight_lb"])),
             ("Postage", dollars(line["postage"])),
             ("Postage per pound", dollars(line["postage_per_lb"])),
         ]
     )
-    per_person = dollars(boxes["postage_per_person_package"])
-    partial = 0 < boxes["linked_boxes"] < boxes["packages"]
-    if partial and boxes["postage_per_person_package"] is not None:
-        per_person += " *"
 
     def blank(part: dict[str, Any], value: str) -> str:
         return value if part["packages"] else ""
@@ -384,9 +335,13 @@ def tdcj(digest: dict[str, Any]) -> list[Flowable]:
     parts = [individual, boxes]
     columns = ["", "Individual packages", "Boxes"]
     rows = [
-        ["Mailings", f"{individual['packages']:,}", f"{boxes['packages']:,}"],
         [
-            "People's packages",
+            "Mailing labels created",
+            f"{individual['packages']:,}",
+            f"{boxes['packages']:,}",
+        ],
+        [
+            "Number of individual inmate packages",
             f"{individual['packages']:,}",
             f"{boxes['people_packages']:,}",
         ],
@@ -395,15 +350,15 @@ def tdcj(digest: dict[str, Any]) -> list[Flowable]:
         ["Postage"] + [blank(p, dollars(p["postage"])) for p in parts],
         ["Average postage each"] + [blank(p, dollars(p["avg_postage"])) for p in parts],
         [
-            "Postage per person's package",
+            "Postage per individual inmate package",
             blank(individual, dollars(individual["avg_postage"])),
-            blank(boxes, per_person),
+            blank(boxes, dollars(boxes["postage_per_person_package"])),
         ],
         ["Postage per pound"] + [blank(p, dollars(p["postage_per_lb"])) for p in parts],
     ]
     explain = (
         "Individual packages: one package mailed to one person. Boxes: one "
-        "box mailed to a unit, holding several people's packages."
+        "box mailed to a unit, holding several individual inmate packages."
     )
     if unsorted["packages"]:
         columns.append("Not marked")
@@ -416,16 +371,8 @@ def tdcj(digest: dict[str, Any]) -> list[Flowable]:
         rows[5].append(dollars(unsorted["avg_postage"]))
         rows[6].append("")
         rows[7].append(dollars(unsorted["postage_per_lb"]))
-    split: list[Flowable] = [para(explain, "explain"), table(rows, columns)]
-    if partial:
-        split.append(
-            para(
-                f"* Over the {boxes['linked_boxes']:,} boxes with requests "
-                f"matched to them, of {boxes['packages']:,}.",
-                "note",
-            )
-        )
-    return section("Texas state prisons (TDCJ): total", totals, KeepTogether(split))
+    split = KeepTogether([para(explain, "explain"), table(rows, columns)])
+    return section("Texas state prisons (TDCJ): total", totals, split)
 
 
 OTHER_LINES = (
@@ -515,74 +462,47 @@ def compare(digest: dict[str, Any]) -> list[Flowable]:
     rows = [
         [
             month_name(digest["month"]),
-            f"{mailed['packages']:,}",
             pounds(mailed["weight_lb"]),
             dollars(mailed["postage"]),
         ],
         [
             month_name(before["month"]),
-            f"{before['mailed']['packages']:,}",
             pounds(before["mailed"]["weight_lb"]),
             dollars(before["mailed"]["postage"]),
         ],
         [
             "Change",
-            change["packages"],
             f"{change['weight_lb']} lb",
             signed_dollars(change["postage"]),
         ],
         [
             "Year so far",
-            f"{year['mailed']['packages']:,}",
             pounds(year["mailed"]["weight_lb"]),
             dollars(year["mailed"]["postage"]),
         ],
     ]
-    sessions = count(year["shipping_sessions"]["count"], "shipping session")
     return section(
         "How this month compares",
         KeepTogether(
             [
-                table(rows, ["", "Mailings", "Weight", "Postage"], total=True),
-                para(
-                    f"Year so far: {date_range(start, year['through'])}, "
-                    f"with {sessions}.",
-                    "note",
-                ),
+                table(rows, ["", "Weight", "Postage"], total=True),
+                para(f"Year so far: {date_range(start, year['through'])}.", "note"),
             ]
         ),
     )
 
 
-def notes(digest: dict[str, Any]) -> list[Flowable]:
-    """What the figures count, and what they leave out."""
-    left_out = digest["not_counted"]
-    lines = [
-        "Mailings are the postage labels the post office scanned and whose "
-        "postage was not refunded, counted in the month they were bought. "
-        "Weights and postage are as printed on the labels.",
-        "A shipping session is a day with at least one mailing; a large "
-        "session is one at which TDCJ boxes were mailed.",
-    ]
-    unused = left_out["refunded_unscanned"]
-    if unused["labels"]:
-        lines.append(
-            f"Not counted: {count(unused['labels'], 'unused label')} "
-            f"refunded (${rounded(unused['postage_cents'], 100, 2)})."
-        )
-    unscanned = left_out["unscanned"]
-    if unscanned["labels"]:
-        lines.append(
-            f"Not counted: {count(unscanned['labels'], 'label')} not scanned "
-            f"by the post office (yet)."
-        )
-    year_from = digest["year_to_date"]["from"]
-    if digest["data_starts"] and digest["data_starts"] > year_from:
-        lines.append(
-            f"The year so far starts on {long_date(digest['data_starts'])}, "
-            "the oldest label in IBP's records."
-        )
-    return section("About these figures", *(para(text, "note") for text in lines))
+def notes(_digest: dict[str, Any]) -> list[Flowable]:
+    """One line on how far the figures can be trusted, in Beki's words."""
+    return section(
+        "About these figures",
+        para(
+            "This data is compiled in good faith and reflects our mailing "
+            "numbers as accurately as we can determine within the limits of "
+            "our mailing program.",
+            "note",
+        ),
+    )
 
 
 def story(digest: dict[str, Any]) -> list[Flowable]:
