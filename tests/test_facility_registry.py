@@ -843,8 +843,8 @@ def test_decide_batch_reports_each_outcome(registry, capsys):
 
 
 def test_a_database_failure_fails_only_its_key(registry, capsys):
-    """A database error writing one key rolls that decision back, is reported
-    without values, and the next key is still decided."""
+    """A database error after one key's row is updated rolls that decision
+    back, is reported without values, and the next key is still decided."""
     sessions, _ = registry
     engine = sessions.kw["bind"]
 
@@ -854,7 +854,7 @@ def test_a_database_failure_fails_only_its_key(registry, capsys):
         ):
             raise sqlite3.OperationalError("disk I/O error near 742 Secretive Ln")
 
-    sa.event.listen(engine, "before_cursor_execute", fail_home)
+    sa.event.listen(engine, "after_cursor_execute", fail_home)
     try:
         status, out, _ = run_batch(
             registry,
@@ -866,7 +866,7 @@ def test_a_database_failure_fails_only_its_key(registry, capsys):
             client=None,
         )
     finally:
-        sa.event.remove(engine, "before_cursor_execute", fail_home)
+        sa.event.remove(engine, "after_cursor_execute", fail_home)
     assert status == 1 and out is not None
     home, lost = out["results"]
     assert home["outcome"] == "failed"
