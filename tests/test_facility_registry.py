@@ -3,6 +3,7 @@ and addresses; public institutions' names only as decisions)."""
 
 # pylint: disable=redefined-outer-name
 
+import io
 import json
 import sqlite3
 from contextlib import closing
@@ -707,3 +708,273 @@ def test_database_failure_exits_1_without_values(registry, capsys):
     status, out, err = run(registry, capsys, "list")
     assert (status, out) == (1, None)
     assert err == "facility registry failed: OperationalError: SQLITE_ERROR\n"
+
+
+# --- decide-batch ------------------------------------------------------------------
+
+
+def run_batch(
+    registry, capsys, decisions: Any, *argv: str, client: Any = "fake"
+) -> tuple[int, Optional[dict], str]:
+    """Run decide-batch with ``decisions`` (JSON-encoded unless bytes) on
+    stdin; return as ``run`` does."""
+    sessions, fake = registry
+    if client == "fake":
+        client = EasyPost(KEY, urlopen=fake, sleep=lambda _: None)
+    data = decisions if isinstance(decisions, bytes) else json.dumps(decisions).encode()
+    status = facility_registry.main(
+        ["decide-batch", "--by", "claude", *argv],
+        sessions=sessions,
+        client=client,
+        now=NOW,
+        stdin=io.BytesIO(data),
+    )
+    out, err = capsys.readouterr()
+    return status, (json.loads(out) if out else None), err
+
+
+JAIL_DECISION = {
+    "key": JAIL_KEY,
+    "category": "county_jail",
+    "name": "Example County Jail",
+    "note": "named on the label",
+}
+
+
+def test_decide_batch_decides_each_key_as_decide_does(registry, capsys):
+    """Every key decided in one run: each row as decide writes it, a private
+    one with no name, address or note and no EasyPost read; exit 0."""
+    sessions, fake = registry
+    status, out, err = run_batch(
+        registry,
+        capsys,
+        [JAIL_DECISION, {"key": HOME_KEY, "category": "private", "note": None}],
+    )
+    assert (status, err) == (0, "")
+    assert out is not None
+    assert out["counts"] == {"decided": 2, "refused": 0, "failed": 0}
+    jail, home = out["results"]
+    assert (jail["key"], jail["outcome"]) == (JAIL_KEY, "decided")
+    assert jail["decided"]["facility_name"] == "Example County Jail"
+    assert jail["decided"]["labels"] == 3
+    assert home == {
+        "key": HOME_KEY,
+        "outcome": "decided",
+        "decided": {**home["decided"], "category": "private"},
+    }
+    assert rows(sessions)[JAIL_KEY] == (
+        "county_jail",
+        "county_jail",
+        "Example County Jail",
+        "500 SAMPLE AVE",
+        "SAMPLEVILLE",
+        "TX",
+        "78000",
+        "claude",
+        NOW,
+        "named on the label",
+    )
+    assert rows(sessions)[HOME_KEY] == (
+        "private",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "claude",
+        NOW,
+        None,
+    )
+    assert [path for path, _ in fake.calls] == ["shipments/shp_00000003"]
+
+
+def test_decide_batch_reports_each_outcome(registry, capsys):
+    """A key refused or failed doesn't stop the rest; each is reported, and
+    the exit status is 1 when any failed."""
+    sessions, _ = registry
+    before = rows(sessions)
+    status, out, err = run_batch(
+        registry,
+        capsys,
+        [
+            {"key": DECIDED_KEY, "category": "private"},
+            {"key": LOST_KEY, "category": "ice", "name": "X"},
+            {"key": ORPHAN_KEY, "category": "ice", "name": "X"},
+            {"key": "0123456789abcdef", "category": "private"},
+            JAIL_DECISION,
+        ],
+    )
+    assert status == 1
+    assert err == "facility registry: decide-batch: 3 refused, 1 failed\n"
+    assert out is not None
+    assert out["counts"] == {"decided": 1, "refused": 3, "failed": 1}
+    results = out["results"]
+    assert [(r["key"], r["outcome"]) for r in results] == [
+        (DECIDED_KEY, "refused"),
+        (LOST_KEY, "failed"),
+        (ORPHAN_KEY, "refused"),
+        ("0123456789abcdef", "refused"),
+        (JAIL_KEY, "decided"),
+    ]
+    assert results[0]["error"] == "already decided; use change"
+    assert results[1]["error"].startswith("GET shipment: HTTP 404")
+    assert "no stored label" in results[2]["error"]
+    assert results[3]["error"] == "unknown facility key"
+    after = rows(sessions)
+    assert after[JAIL_KEY][0] == "county_jail"
+    assert {k: v for k, v in after.items() if k != JAIL_KEY} == {
+        k: v for k, v in before.items() if k != JAIL_KEY
+    }
+
+
+def test_decide_batch_refused_without_a_failure_exits_3(registry, capsys):
+    """Refused keys and no failure: exit 3, the others decided."""
+    sessions, _ = registry
+    status, out, err = run_batch(
+        registry,
+        capsys,
+        [
+            {"key": HOME_KEY, "category": "private"},
+            {"key": DECIDED_KEY, "category": "private"},
+        ],
+        client=None,
+    )
+    assert status == 3 and "1 refused, 0 failed" in err
+    assert out is not None
+    assert out["counts"] == {"decided": 1, "refused": 1, "failed": 0}
+    assert rows(sessions)[HOME_KEY][0] == "private"
+
+
+def test_decide_batch_never_overwrites_a_decision_made_meanwhile(registry, capsys):
+    """A key decided while its address was read is refused, as with decide."""
+    sessions, _ = registry
+
+    def decide_meanwhile():
+        with sessions() as session:
+            row = session.get(models.Facility, JAIL_KEY)
+            row.category, row.decided_by, row.decided_at = "private", "other", NOW
+            session.commit()
+
+    client = StubClient(shipment(3, NOW, **JAIL), decide_meanwhile)
+    status, out, _ = run_batch(registry, capsys, [JAIL_DECISION], client=client)
+    assert status == 3 and out is not None
+    assert out["results"][0]["error"] == "decided meanwhile; nothing written"
+    assert rows(sessions)[JAIL_KEY][0] == "private"
+
+
+def test_decide_batch_needs_a_key_only_for_an_institution(
+    registry, capsys, monkeypatch, tmp_path
+):
+    """No usable key and an institution in the batch: exit 2 before any
+    decision, the private ones too; a batch of private keys needs none."""
+    sessions, _ = registry
+    for name in ("EASYPOST_API_KEY", "EASYPOST_API_KEY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    before = rows(sessions)
+    empty = tmp_path / "key"
+    empty.write_text("", encoding="utf-8")
+    batch = [{"key": HOME_KEY, "category": "private"}, JAIL_DECISION]
+    status, out, err = run_batch(
+        registry, capsys, batch, "--key-file", str(empty), client=None
+    )
+    assert (status, out) == (2, None) and "is empty" in err
+    assert rows(sessions) == before
+    status, _, _ = run_batch(registry, capsys, batch[:1], client=None)
+    assert status == 0
+
+
+BAD_BATCHES: list[Any] = [
+    b"",
+    b"not json",
+    b"\xff",
+    b"[" * 100000,
+    b'{"key": "0123456789abcdef", "category": "private"}',
+    [],
+    [{"key": f"{n:016x}", "category": "private"} for n in range(501)],
+    ["0123456789abcdef private"],
+    [{"key": "0123456789ABCDEF", "category": "private"}],
+    [{"key": "0123456789abcde", "category": "private"}],
+    [{"key": "$(reboot)", "category": "private"}],
+    [{"key": 123, "category": "private"}],
+    [{"category": "private"}],
+    [{"key": "0123456789abcdef"}],
+    [{"key": "0123456789abcdef", "category": "undecided"}],
+    [{"key": "0123456789abcdef", "category": "jail", "name": "X"}],
+    [{"key": "0123456789abcdef", "category": ["private"]}],
+    [{"key": "0123456789abcdef", "category": "county_jail"}],
+    [{"key": "0123456789abcdef", "category": "county_jail", "name": None}],
+    [{"key": "0123456789abcdef", "category": "county_jail", "name": ""}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": 'A "B"'}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A $B"}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A `b`"}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A'B"}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A" * 81}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": ["A"]}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A", "note": "x$y"}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A", "note": "x\ny"}],
+    [{"key": "0123456789abcdef", "category": "ice", "name": "A", "note": ""}],
+    [{"key": "0123456789abcdef", "category": "private", "name": "Somebody"}],
+    [{"key": "0123456789abcdef", "category": "private", "note": "100 Example Rd"}],
+    [{"key": "0123456789abcdef", "category": "private", "by": "jstarr"}],
+    b'[{"key": "0123456789abcdef", "category": "ice", "category": "private"}]',
+    [
+        {"key": "0123456789abcdef", "category": "private"},
+        {"key": "0123456789abcdef", "category": "private"},
+    ],
+]
+
+
+@pytest.mark.parametrize("data", BAD_BATCHES)
+def test_a_bad_batch_exits_64_touching_nothing(capsys, data):
+    """Every decision is checked, as decide's arguments are, before the
+    database or EasyPost; one bad one refuses the batch."""
+    fake = FakeEasyPost()
+    client = EasyPost(KEY, urlopen=fake, sleep=lambda _: None)
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+    status = facility_registry.main(
+        ["decide-batch", "--by", "claude"],
+        sessions=no_sessions,  # type: ignore[arg-type]
+        client=client,
+        now=NOW,
+        stdin=io.BytesIO(raw),
+    )
+    out, err = capsys.readouterr()
+    assert (status, out) == (64, "")
+    assert err.startswith("facility registry: decide-batch: ")
+    assert err.count("\n") == 1 and "Somebody" not in err and "Example" not in err
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["decide-batch"], ["decide-batch", "--by", "Claude"], ["decide-batch", "x"]],
+)
+def test_decide_batch_bad_arguments_exit_64(capsys, argv):
+    """``--by`` is required and checked; nothing else is taken."""
+    status = facility_registry.main(
+        argv, sessions=no_sessions, stdin=io.BytesIO(b"[]")  # type: ignore[arg-type]
+    )
+    assert status == 64 and "usage:" in capsys.readouterr().err
+
+
+def test_one_bad_decision_writes_none_of_the_batch(registry, capsys):
+    """Valid decisions before a bad one (a private key with a name) are not
+    written either."""
+    sessions, fake = registry
+    before = rows(sessions)
+    status, out, err = run_batch(
+        registry,
+        capsys,
+        [
+            {"key": HOME_KEY, "category": "private"},
+            JAIL_DECISION,
+            {"key": LOST_KEY, "category": "private", "name": "Somebody"},
+        ],
+    )
+    assert (status, out) == (64, None)
+    assert err == (
+        "facility registry: decide-batch: decision 3: "
+        "name is only for an institution, not private\n"
+    )
+    assert rows(sessions) == before and fake.calls == []

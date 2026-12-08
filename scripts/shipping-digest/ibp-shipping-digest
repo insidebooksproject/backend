@@ -3,7 +3,8 @@
 
 Runs ``python -m ibp.shipping_digest`` (``report``), ``python -m
 ibp.shipping_digest_pdf`` (``pdf``) or ``python -m ibp.facility_registry``
-(``undecided``, ``decide``, ``change``, ``show``, ``list``) with ``docker
+(``undecided``, ``decide``, ``decide-batch``, ``change``, ``show``,
+``list``) with ``docker
 compose run --rm`` in the stack at /srv/ibp, so it uses the deployed backend
 image and database. Stdout is the module's one JSON document (for ``pdf``,
 the PDF); compose, the database bootstrap and errors go to stderr.
@@ -12,6 +13,12 @@ the PDF); compose, the database bootstrap and errors go to stderr.
 bytes, a JSON object, checked here: else exit 65 before anything runs) and
 hands it to the module on the container's stdin, so the PDF shows the
 figures of the document the caller checked.
+
+``decide-batch`` reads a JSON list of decisions on stdin (``read_batch``:
+1 to ``LIMIT_MAX`` of them, each checked like ``decide``'s arguments, no
+key twice; else exit 64 before anything runs) and hands the module a list
+rebuilt from the checked values on the container's stdin, so names and
+notes never pass through a shell and one container decides them all.
 
 Every argument is parsed and checked here against the same fixed patterns
 and category lists as ``ibp/facilities.py`` (copied below; a test keeps
@@ -22,7 +29,8 @@ anything runs.
 The EasyPost key (the shipment sync's key file) stays on the host and is
 mounted read-only into the one-off container only when the command reads
 addresses from EasyPost (GET only): ``undecided`` without ``--no-address``,
-and ``decide`` or ``change`` to an institution.
+``decide`` or ``change`` to an institution, and ``decide-batch`` with an
+institution among its decisions.
 
 The one-off container runs with Docker's logging driver ``none`` (a compose
 override written for the run and removed after it), so its stdout, which
@@ -98,6 +106,8 @@ LAST_YEAR = 2100
 TIMEZONE = "America/Chicago"
 # From ibp/facility_registry.py.
 LIMIT_MAX = 500
+MAX_BATCH_INPUT = 1 << 20
+BATCH_FIELDS = frozenset({"key", "category", "name", "note"})
 
 # The compose override each run is given: no container log (see the module
 # docstring). The attached output still reaches the caller.
@@ -190,6 +200,12 @@ def build_parser() -> Parser:
     listing.add_argument("--limit", type=limit)
     listing.add_argument("--no-address", action="store_true")
     add_decision(commands.add_parser("decide", help="decide a key"), DECISIONS)
+    batch = commands.add_parser(
+        "decide-batch", help="decide keys (a JSON list of decisions on stdin)"
+    )
+    batch.add_argument(
+        "--by", required=True, type=matching(BY_PATTERN, "a decider's name")
+    )
     add_decision(
         commands.add_parser("change", help="correct a decided key"),
         FACILITY_CATEGORIES,
@@ -219,6 +235,8 @@ def needs_key(args: argparse.Namespace) -> bool:
     """Whether the command reads addresses from EasyPost."""
     if args.command == "undecided":
         return not args.no_address
+    if args.command == "decide-batch":
+        return any(entry["category"] in INSTITUTIONS for entry in args.decisions)
     return args.command in ("decide", "change") and args.category in INSTITUTIONS
 
 
@@ -234,6 +252,8 @@ def module_argv(args: argparse.Namespace) -> list[str]:
             argv += ["--limit", str(args.limit)]
         if args.no_address:
             argv.append("--no-address")
+    elif args.command == "decide-batch":
+        argv += ["--by", args.by]
     elif args.command in ("decide", "change"):
         argv += [args.key, args.category, "--by", args.by]
         if args.name is not None:
@@ -319,11 +339,84 @@ def read_digest(stream) -> bytes | None:
     return data
 
 
+class BadBatch(ValueError):
+    """``decide-batch``'s stdin is not a valid batch (fixed text and a
+    decision's number, never a value)."""
+
+
+def unique_fields(pairs: list) -> dict:
+    """A JSON object's fields, refusing one given twice."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise BadBatch("a field given twice in one object")
+    return fields
+
+
+def batch_entry(entry, number: int) -> dict[str, str]:
+    """One decision of a batch, checked as ``decide``'s arguments are and
+    rebuilt from the checked values (name and note only when given)."""
+    where = f"decision {number}"
+    if not isinstance(entry, dict) or not set(entry) <= BATCH_FIELDS:
+        raise BadBatch(f"{where}: not an object of key, category, name and note")
+    key, category = entry.get("key"), entry.get("category")
+    name, note = entry.get("name"), entry.get("note")
+    if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key):
+        raise BadBatch(f"{where}: not a facility key (16 hex digits)")
+    if not isinstance(category, str) or category not in DECISIONS:
+        raise BadBatch(f"{where}: not a category decide takes")
+    if name is not None and not (
+        isinstance(name, str) and NAME_PATTERN.fullmatch(name)
+    ):
+        raise BadBatch(f"{where}: not a facility name of plain characters")
+    if note is not None and not (
+        isinstance(note, str) and NOTE_PATTERN.fullmatch(note)
+    ):
+        raise BadBatch(f"{where}: not a plain note")
+    if category in INSTITUTIONS and name is None:
+        raise BadBatch(f"{where}: name is required for {category}")
+    if category not in INSTITUTIONS and (name is not None or note is not None):
+        raise BadBatch(f"{where}: {category} takes no name and no note")
+    checked = {"key": key, "category": category}
+    if name is not None:
+        checked["name"] = name
+    if note is not None:
+        checked["note"] = note
+    return checked
+
+
+def read_batch(stream) -> list[dict[str, str]] | None:
+    """``decide-batch``'s stdin, checked: a JSON list of 1 to ``LIMIT_MAX``
+    decisions (``{"key", "category", "name", "note"}``, name and note left
+    out or null when there is none), each as ``decide``'s arguments, no key
+    twice, at most ``MAX_BATCH_INPUT`` bytes; else None (after saying why
+    on stderr)."""
+    data = stream.read(MAX_BATCH_INPUT + 1)
+    try:
+        if len(data) > MAX_BATCH_INPUT:
+            raise BadBatch(f"stdin is over {MAX_BATCH_INPUT} bytes")
+        try:
+            entries = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+            raise BadBatch("stdin is not JSON") from error
+        if not isinstance(entries, list) or not 1 <= len(entries) <= LIMIT_MAX:
+            raise BadBatch(f"stdin is not a list of 1 to {LIMIT_MAX} decisions")
+        checked = [batch_entry(entry, n) for n, entry in enumerate(entries, 1)]
+        seen: set[str] = set()
+        for number, entry in enumerate(checked, 1):
+            if entry["key"] in seen:
+                raise BadBatch(f"decision {number}: a key given twice")
+            seen.add(entry["key"])
+    except BadBatch as error:
+        print(f"decide-batch: {error}; nothing run", file=sys.stderr)
+        return None
+    return checked
+
+
 def main(argv: list[str] | None = None, stdin=None) -> int:
-    """Check the arguments (and ``pdf``'s stdin), take the lock, run the
-    module; return its exit status (64 bad arguments, 65 not a digest on
-    ``pdf``'s stdin, 75 lock held, 2 no key needed). ``stdin`` (binary) is
-    for tests."""
+    """Check the arguments (and ``pdf``'s or ``decide-batch``'s stdin), take
+    the lock, run the module; return its exit status (64 bad arguments or
+    batch, 65 not a digest on ``pdf``'s stdin, 75 lock held, 2 no key
+    needed). ``stdin`` (binary) is for tests."""
     try:
         args = parse_args(argv)
     except SystemExit as stop:
@@ -334,6 +427,11 @@ def main(argv: list[str] | None = None, stdin=None) -> int:
         if data is None:
             return DATA_ERROR
         run_input["input"] = data
+    elif args.command == "decide-batch":
+        args.decisions = read_batch(stdin if stdin is not None else sys.stdin.buffer)
+        if args.decisions is None:
+            return USAGE
+        run_input["input"] = (json.dumps(args.decisions) + "\n").encode("ascii")
     lock = take_lock(LOCK_FILE)
     if lock is None:
         print(

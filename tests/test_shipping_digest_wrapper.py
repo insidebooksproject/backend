@@ -6,6 +6,7 @@ import datetime
 import importlib.machinery
 import importlib.util
 import io
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -20,6 +21,8 @@ from ibp import (
     shipping_digest,
     shipping_digest_pdf,
 )
+
+from .test_facility_registry import BAD_BATCHES
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 SCRIPT = SCRIPTS / "shipping-digest" / "ibp-shipping-digest"
@@ -215,6 +218,10 @@ BAD = [
     ["list", "extra"],
     ["pdf", "--month", "2026-11"],
     ["pdf", "-"],
+    ["decide-batch"],
+    ["decide-batch", "--by", "Claude"],
+    ["decide-batch", "--by", "claude", KEY],
+    ["decide-batch", "--by", "claude", "--key-file", "/tmp/key"],
 ]
 
 
@@ -413,12 +420,14 @@ def test_the_copied_rules_equal_the_backends():
     )
     assert wrapper.TIMEZONE == clock.DEFAULT_TIMEZONE
     assert wrapper.LIMIT_MAX == facility_registry.LIMIT_MAX
+    assert wrapper.MAX_BATCH_INPUT == facility_registry.MAX_BATCH_INPUT
+    assert wrapper.BATCH_FIELDS == facility_registry.BATCH_FIELDS
     assert wrapper.USAGE == facility_registry.USAGE == shipping_digest.USAGE
 
 
 def test_pdf_hands_its_stdin_to_the_container(host):
-    """``pdf`` passes the report on stdin to the module, unchanged, and only
-    ``pdf`` gives the container any input."""
+    """``pdf`` passes the report on stdin to the module, unchanged, and a
+    command that reads no stdin gives the container none."""
     _, recorder = host
     report = b'{"schema": 2, "month": "2026-11"}\n'
     assert wrapper.main(["pdf"], io.BytesIO(report)) == 0
@@ -449,9 +458,127 @@ def test_pdf_limits_equal_the_modules():
 def test_the_readme_names_every_command_and_exit_status():
     """The README documents each subcommand and exit status."""
     readme = (SCRIPT.parent / "README.md").read_text()
-    for command in ("report", "pdf", "undecided", "decide", "change", "show", "list"):
+    for command in (
+        "report",
+        "pdf",
+        "undecided",
+        "decide",
+        "decide-batch",
+        "change",
+        "show",
+        "list",
+    ):
         assert f"`{command}" in readme, command
     for status in (0, 1, 2, 3, 64, 65, 75):
         assert re.search(rf"^- {status}: ", readme, re.MULTILINE), status
     assert "ibp.job=shipping-digest" in readme
     assert "run.lock" in readme
+
+
+PRIVATE_DECISION = {"key": KEY, "category": "private"}
+JAIL_DECISION = {
+    "key": "fedcba9876543210",
+    "category": "county_jail",
+    "name": "Example County Jail",
+    "note": "jail: sheriff address",
+}
+
+
+@pytest.mark.parametrize(
+    "decisions, key",
+    [
+        ([PRIVATE_DECISION], False),
+        ([{**PRIVATE_DECISION, "name": None, "note": None}], False),
+        ([PRIVATE_DECISION, JAIL_DECISION], True),
+    ],
+)
+def test_decide_batch_hands_the_checked_decisions_to_the_container(
+    host, decisions, key
+):
+    """``decide-batch`` hands the module a list rebuilt from the checked
+    values (no null name or note), on stdin, the module accepts it as the
+    same decisions, and the key is mounted only for an institution."""
+    root, recorder = host
+    write_key(root)
+    raw = json.dumps(decisions, indent=1).encode()
+    assert wrapper.main(["decide-batch", "--by", "claude"], io.BytesIO(raw)) == 0
+    (command,), (given,) = recorder.commands, recorder.inputs
+    service = command.index("ibp-backend")
+    module = ["ibp.facility_registry", "decide-batch", "--by", "claude"]
+    if key:
+        assert command[service + 3 :] == [
+            *module,
+            "--key-file",
+            wrapper.KEY_IN_CONTAINER,
+        ]
+        assert "-v" in command[:service]
+    else:
+        assert command[service + 3 :] == module
+        assert "-v" not in command[:service]
+    assert given is not None
+    rebuilt = json.loads(given)
+    assert rebuilt == [
+        {field: value for field, value in d.items() if value is not None}
+        for d in decisions
+    ]
+    args = facility_registry.parse_args(module[1:])
+    args.decisions = facility_registry.read_batch(given, args.by)
+    assert facility_registry.needs_key(args) is key
+    assert [(d.key, d.category, d.name, d.note) for d in args.decisions] == [
+        (d["key"], d["category"], d.get("name"), d.get("note")) for d in decisions
+    ]
+
+
+def test_decide_batch_needs_the_key_file_only_for_an_institution(host, capsys):
+    """No key file: a batch with an institution exits 2, a private one runs."""
+    _, recorder = host
+    raw = json.dumps([PRIVATE_DECISION, JAIL_DECISION]).encode()
+    assert wrapper.main(["decide-batch", "--by", "claude"], io.BytesIO(raw)) == 2
+    assert "no EasyPost key" in capsys.readouterr().err
+    raw = json.dumps([PRIVATE_DECISION]).encode()
+    assert wrapper.main(["decide-batch", "--by", "claude"], io.BytesIO(raw)) == 0
+    assert len(recorder.commands) == 1
+
+
+def batch_bytes(data) -> bytes:
+    """A test batch as stdin."""
+    return data if isinstance(data, bytes) else json.dumps(data).encode()
+
+
+@pytest.mark.parametrize("data", BAD_BATCHES)
+def test_a_bad_batch_exits_64_and_runs_nothing(host, capsys, data):
+    """A batch the module would refuse exits 64 before the lock or docker,
+    without echoing any value."""
+    root, recorder = host
+    status = wrapper.main(
+        ["decide-batch", "--by", "claude"], io.BytesIO(batch_bytes(data))
+    )
+    assert status == wrapper.USAGE == 64
+    err = capsys.readouterr().err
+    assert err.startswith("decide-batch: ") and err.endswith("; nothing run\n")
+    assert "Somebody" not in err and "Example" not in err
+    assert not recorder.commands
+    assert not (root / "state").exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        *BAD_BATCHES,
+        [PRIVATE_DECISION],
+        [JAIL_DECISION, PRIVATE_DECISION],
+        [{**JAIL_DECISION, "note": None}],
+        [{**PRIVATE_DECISION, "name": None}],
+        [{"key": f"{n:016x}", "category": "private"} for n in range(500)],
+    ],
+)
+def test_the_wrapper_and_module_check_a_batch_alike(data):
+    """The wrapper refuses exactly the batches the module refuses."""
+    raw = batch_bytes(data)
+    wrapped = wrapper.read_batch(io.BytesIO(raw))
+    try:
+        facility_registry.read_batch(raw, "claude")
+    except facility_registry.BadBatch:
+        assert wrapped is None
+    else:
+        assert wrapped is not None

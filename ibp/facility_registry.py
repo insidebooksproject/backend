@@ -10,6 +10,9 @@ Run as ``python -m ibp.facility_registry <command>`` (on ibp-server through
   line), unless ``--no-address``;
 - ``decide KEY CATEGORY --by BY [--name NAME] [--note NOTE] [--key-file F]``:
   decide an undecided key;
+- ``decide-batch --by BY [--key-file F]``: decide many undecided keys in
+  one run, from a JSON list on stdin (``read_batch``), each as ``decide``
+  would;
 - ``change KEY CATEGORY --by BY [--name NAME] [--note NOTE] [--key-file F]``:
   correct a decided one (``undecided`` puts it back);
 - ``show KEY`` and ``list [--category C]``: what is decided.
@@ -27,6 +30,13 @@ Exit status: 0 ok; 1 an EasyPost, database or other failure; 2 no usable
 EasyPost key (only when one is needed); 3 refused (an unknown key, a key
 not in the state the command needs, or a decision made meanwhile); 64 bad
 arguments. Errors are one line on stderr, with no address or value.
+
+``decide-batch`` checks its whole stdin first: if it isn't a list of 1 to
+``LIMIT_MAX`` valid decisions with no key twice, it exits 64 with nothing
+written. Else it decides each key in turn, independently (one refused or
+failed doesn't stop the rest), and prints its document whatever their
+outcomes: 0 if every key was decided, 3 if any was refused and none failed,
+1 if any failed. A missing EasyPost key (2) stops it before any decision.
 """
 
 import argparse
@@ -38,7 +48,7 @@ import sys
 import urllib.parse
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from typing import Any, NoReturn, Optional
+from typing import Any, BinaryIO, NoReturn, Optional
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session, selectinload, sessionmaker
@@ -70,6 +80,9 @@ USAGE = 64
 
 LIMIT_MAX = 500
 DEFAULT_LIMIT = 100
+# The largest stdin ``decide-batch`` reads, and the fields of one decision.
+MAX_BATCH_INPUT = 1 << 20
+BATCH_FIELDS = frozenset({"key", "category", "name", "note"})
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The address fields shown for an undecided key; the name line is never read.
 ADDRESS_FIELDS = ("company", "street1", "street2", "city", "state", "zip")
@@ -88,6 +101,11 @@ class Refused(RuntimeError):
 
 class BadAnswer(RuntimeError):
     """EasyPost's answer can't be used for this key: fixed text (exit 1)."""
+
+
+class BadBatch(ValueError):
+    """``decide-batch``'s stdin is not a valid batch: fixed text and a
+    decision's number, never a value (exit 64)."""
 
 
 # --- the command line ----------------------------------------------------------
@@ -138,6 +156,21 @@ def add_decision(parser: argparse.ArgumentParser, categories: Iterable[str]) -> 
     parser.add_argument("--key-file", help="the EasyPost production key's file")
 
 
+def decision_problem(
+    category: str, name: Optional[str], note: Optional[str]
+) -> Optional[str]:
+    """What is wrong with a decision's name and note for its category, if
+    anything: an institution needs a name, and only an institution takes a
+    name or a note."""
+    if category in INSTITUTIONS and name is None:
+        return f"--name is required for {category}"
+    if category not in INSTITUTIONS and name is not None:
+        return f"--name is only for an institution, not {category}"
+    if category not in INSTITUTIONS and note is not None:
+        return f"--note is only for an institution, not {category}"
+    return None
+
+
 def build_parser() -> Parser:
     """The command line's parser."""
     parser = Parser(
@@ -155,6 +188,13 @@ def build_parser() -> Parser:
     add_decision(
         commands.add_parser("decide", help="decide an undecided key"), DECISIONS
     )
+    batch = commands.add_parser(
+        "decide-batch", help="decide undecided keys (a JSON list on stdin)"
+    )
+    batch.add_argument(
+        "--by", required=True, type=matching(BY_PATTERN, "a decider's name")
+    )
+    batch.add_argument("--key-file", help="the EasyPost production key's file")
     add_decision(
         commands.add_parser("change", help="correct a decided key"),
         models.FACILITY_CATEGORIES,
@@ -171,19 +211,86 @@ def parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command in ("decide", "change"):
-        if args.category in INSTITUTIONS and args.name is None:
-            parser.error(f"--name is required for {args.category}")
-        if args.category not in INSTITUTIONS and args.name is not None:
-            parser.error(f"--name is only for an institution, not {args.category}")
-        if args.category not in INSTITUTIONS and args.note is not None:
-            parser.error(f"--note is only for an institution, not {args.category}")
+        problem = decision_problem(args.category, args.name, args.note)
+        if problem is not None:
+            parser.error(problem)
     return args
+
+
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object's fields, refusing one given twice."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise BadBatch("a field given twice in one object")
+    return fields
+
+
+def batch_entry(entry: Any, by: str, number: int) -> argparse.Namespace:
+    """One decision of a batch, checked as ``decide``'s arguments are, as
+    ``decide``'s parsed arguments; else ``BadBatch``."""
+    where = f"decision {number}"
+    if not isinstance(entry, dict) or not set(entry) <= BATCH_FIELDS:
+        raise BadBatch(f"{where}: not an object of key, category, name and note")
+    key, category = entry.get("key"), entry.get("category")
+    name, note = entry.get("name"), entry.get("note")
+    if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key):
+        raise BadBatch(f"{where}: not a facility key (16 hex digits)")
+    if not isinstance(category, str) or category not in DECISIONS:
+        raise BadBatch(f"{where}: not a category decide takes")
+    if name is not None and not (
+        isinstance(name, str) and NAME_PATTERN.fullmatch(name)
+    ):
+        raise BadBatch(f"{where}: not a facility name of plain characters")
+    if note is not None and not (
+        isinstance(note, str) and NOTE_PATTERN.fullmatch(note)
+    ):
+        raise BadBatch(f"{where}: not a plain note")
+    problem = decision_problem(category, name, note)
+    if problem is not None:
+        raise BadBatch(f"{where}: {problem.replace('--', '')}")
+    return argparse.Namespace(
+        command="decide", key=key, category=category, by=by, name=name, note=note
+    )
+
+
+def read_batch(data: bytes, by: str) -> list[argparse.Namespace]:
+    """``decide-batch``'s stdin, a JSON list of 1 to ``LIMIT_MAX`` decisions
+    (``{"key": KEY, "category": CATEGORY, "name": NAME, "note": NOTE}``,
+    name and note left out or null when there is none), each checked as
+    ``decide``'s arguments are and no key twice; else ``BadBatch``."""
+    if len(data) > MAX_BATCH_INPUT:
+        raise BadBatch(f"stdin is over {MAX_BATCH_INPUT} bytes")
+    try:
+        entries = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise BadBatch("stdin is not JSON") from error
+    if not isinstance(entries, list) or not 1 <= len(entries) <= LIMIT_MAX:
+        raise BadBatch(f"stdin is not a list of 1 to {LIMIT_MAX} decisions")
+    decisions = [batch_entry(entry, by, n) for n, entry in enumerate(entries, 1)]
+    seen: set[str] = set()
+    for number, entry in enumerate(decisions, 1):
+        if entry.key in seen:
+            raise BadBatch(f"decision {number}: a key given twice")
+        seen.add(entry.key)
+    return decisions
+
+
+def read_decisions(args: argparse.Namespace, stream: BinaryIO) -> None:
+    """Read ``decide-batch``'s decisions from ``stream`` into ``args``;
+    exit 64 (``SystemExit``) if they are bad."""
+    try:
+        args.decisions = read_batch(stream.read(MAX_BATCH_INPUT + 1), args.by)
+    except BadBatch as error:
+        print(f"facility registry: decide-batch: {error}", file=sys.stderr)
+        raise SystemExit(USAGE) from error
 
 
 def needs_key(args: argparse.Namespace) -> bool:
     """Whether the command reads addresses from EasyPost."""
     if args.command == "undecided":
         return not args.no_address
+    if args.command == "decide-batch":
+        return any(entry.category in INSTITUTIONS for entry in args.decisions)
     return args.command in ("decide", "change") and args.category in INSTITUTIONS
 
 
@@ -446,6 +553,47 @@ def decide(
         return {"decided": row_json(row, label_counts(session).get(args.key, 0))}
 
 
+def decide_batch(
+    args: argparse.Namespace,
+    sessions: sessionmaker,
+    client: Optional[EasyPost],
+    now: datetime.datetime,
+) -> dict[str, Any]:
+    """Decide each of the batch's keys in turn, as ``decide`` does, each on
+    its own: a key refused or failed is reported and the rest go on."""
+    results: list[dict[str, Any]] = []
+    for entry in args.decisions:
+        result: dict[str, Any] = {"key": entry.key}
+        try:
+            result.update(outcome="decided", **decide(entry, sessions, client, now))
+        except Refused as error:
+            result.update(outcome="refused", error=str(error))
+        except (BadAnswer, MissingKey) as error:
+            result.update(outcome="failed", error=str(error))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            result.update(outcome="failed", error=describe_failure(error))
+        results.append(result)
+    counts = {
+        outcome: sum(result["outcome"] == outcome for result in results)
+        for outcome in ("decided", "refused", "failed")
+    }
+    return {"counts": counts, "results": results}
+
+
+def batch_status(result: dict[str, Any]) -> int:
+    """``decide-batch``'s exit status: 1 if any key failed, else 3 if any
+    was refused, else 0; the counts on stderr unless 0."""
+    counts = result["counts"]
+    if not counts["failed"] and not counts["refused"]:
+        return OK
+    print(
+        f"facility registry: decide-batch: {counts['refused']} refused, "
+        f"{counts['failed']} failed",
+        file=sys.stderr,
+    )
+    return FAILED if counts["failed"] else REFUSED
+
+
 def change(
     args: argparse.Namespace,
     sessions: sessionmaker,
@@ -533,6 +681,8 @@ def run(
         return undecided(args, sessions, client)
     if args.command == "decide":
         return decide(args, sessions, client, now)
+    if args.command == "decide-batch":
+        return decide_batch(args, sessions, client, now)
     if args.command == "change":
         return change(args, sessions, client, now)
     if args.command == "show":
@@ -545,11 +695,15 @@ def main(
     sessions: Optional[sessionmaker] = None,
     client: Optional[EasyPost] = None,
     now: Optional[datetime.datetime] = None,
+    stdin: Optional[BinaryIO] = None,
 ) -> int:
     """Run a registry command; return its exit status (see the module
-    docstring). ``sessions``, ``client`` and ``now`` are for tests."""
+    docstring). ``sessions``, ``client``, ``now`` and ``stdin`` (binary,
+    read only by ``decide-batch``) are for tests."""
     try:
         args = parse_args(argv)
+        if args.command == "decide-batch":
+            read_decisions(args, stdin if stdin is not None else sys.stdin.buffer)
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else USAGE
     if now is None:
@@ -575,7 +729,7 @@ def main(
         print(f"facility registry failed: {describe_failure(error)}", file=sys.stderr)
         return FAILED
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
-    return OK
+    return batch_status(result) if args.command == "decide-batch" else OK
 
 
 if __name__ == "__main__":

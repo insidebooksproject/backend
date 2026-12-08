@@ -451,8 +451,8 @@ the key, as `undecided`, with a `suggested_category` from keyword rules on
 the name and company lines (and on a street line that is neither a street
 nor a P.O. box), and never writes it again once decided. A decision sets
 its `category` once, with who decided and when, through `python -m
-ibp.facility_registry` (`undecided`, `decide`, `change`, `show`, `list`;
-one JSON document on stdout). The categories, and the digest line each
+ibp.facility_registry` (`undecided`, `decide`, `decide-batch`, `change`,
+`show`, `list`; one JSON document on stdout). The categories, and the digest line each
 rolls up to:
 
 | category | what it is | line |
