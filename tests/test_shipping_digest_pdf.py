@@ -106,24 +106,23 @@ def test_the_figures_are_copied_as_they_are(november):
         amount = november["lines"][line]
         assert f"{amount['weight_lb']} lb" in shown
         assert f"${amount['postage']}" in shown
-    sessions = mailed_["shipping_sessions"]
-    assert f"${sessions['large']['avg_postage']}" in shown
-    assert f"{sessions['large']['avg_lb']} lb" in shown
-    assert sessions["smaller"]["count"] == 0  # every label was bought on one day
-    assert "Smaller sessions\n0\n" in shown
     change = november["previous_month"]["change"]
-    assert change["packages"] in shown
+    assert f"{change['weight_lb']} lb" in shown
 
 
 def test_the_wording_is_bekis(november):
-    """Labels are counted as mailings, sessions are split, and there is no
-    average per package in the totals."""
+    """Kept simple for the collective (Beki and Janis, 2026-12-07): no
+    count that adds boxes to individual packages, no shipping sessions,
+    and the TDCJ split in their words."""
     shown = text(november)
-    assert "Mailings (boxes and individual packages)" in shown
-    assert "Large sessions" in shown
-    assert "Smaller sessions" in shown
+    assert "Mailings (boxes and individual packages)" not in shown
+    assert "session" not in shown.lower()
     assert "Average per package" not in shown
     assert "Texas state prisons (TDCJ): total" in shown
+    assert "Mailing labels created" in shown
+    assert "Number of individual inmate packages" in shown
+    assert "Postage per individual inmate package" in shown
+    assert "People's packages" not in shown
 
 
 def test_a_figure_with_no_value_is_n_a(november):
@@ -178,15 +177,14 @@ def test_unmarked_tdcj_labels_get_their_own_column(november):
     assert "Not marked" not in text(november)
 
 
-def test_per_person_postage_says_when_some_boxes_had_no_requests(november):
-    """A footnote says how many boxes the per-person postage is over."""
+def test_per_person_postage_has_no_footnote(november):
+    """Some boxes with no requests matched to them don't add a footnote:
+    Beki found it confusing."""
     boxes = november["lines"]["tdcj"]["boxes"]
     boxes.update(packages=5, linked_boxes=4, postage_per_person_package="2.11")
     shown = text(november)
-    assert "$2.11 *" in shown
-    assert "* Over the 4 boxes with requests matched to them, of 5." in shown
-    boxes.update(linked_boxes=5)
-    assert "Over the" not in text(november)
+    assert "$2.11\n" in shown
+    assert "*" not in shown
 
 
 def test_returns_name_only_facilities_with_two_or_more(november):
@@ -212,17 +210,18 @@ def test_an_incomplete_month_says_so(november):
     assert "may still grow" in text(november)
 
 
-def test_unused_labels_are_noted(november):
-    """The refunded unused labels are counted in the notes, in dollars."""
-    assert "Not counted: 1 unused label refunded ($5.00)." in text(november)
+def test_the_notes_are_one_line_of_good_faith(november):
+    """About these figures is one sentence: no list of what's left out."""
+    shown = text(november)
+    assert "compiled in good faith" in shown
+    assert "Not counted" not in shown
 
 
 def test_the_year_starts_with_the_data(november):
     """A year so far that starts after January 1 says when."""
     november["data_starts"] = "2026-03-02"
     shown = text(november)
-    assert "Year so far: March 2 to November 30, 2026" in shown
-    assert "The year so far starts on March 2, 2026" in shown
+    assert "Year so far: March 2 to November 30, 2026." in shown
 
 
 def test_no_table_cell_wraps(november):
