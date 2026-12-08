@@ -890,6 +890,7 @@ BAD_BATCHES: list[Any] = [
     b"\xff",
     b"[" * 100000,
     b'{"key": "0123456789abcdef", "category": "private"}',
+    b'[{"key": "0123456789abcdef", "category": ' + b"1" * 5000 + b"}]",
     [],
     [{"key": f"{n:016x}", "category": "private"} for n in range(501)],
     ["0123456789abcdef private"],

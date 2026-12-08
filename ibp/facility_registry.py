@@ -262,7 +262,9 @@ def read_batch(data: bytes, by: str) -> list[argparse.Namespace]:
         raise BadBatch(f"stdin is over {MAX_BATCH_INPUT} bytes")
     try:
         entries = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+    except BadBatch:
+        raise
+    except (ValueError, RecursionError) as error:
         raise BadBatch("stdin is not JSON") from error
     if not isinstance(entries, list) or not 1 <= len(entries) <= LIMIT_MAX:
         raise BadBatch(f"stdin is not a list of 1 to {LIMIT_MAX} decisions")
