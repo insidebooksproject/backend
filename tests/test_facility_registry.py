@@ -760,7 +760,21 @@ def test_decide_batch_decides_each_key_as_decide_does(registry, capsys):
     assert home == {
         "key": HOME_KEY,
         "outcome": "decided",
-        "decided": {**home["decided"], "category": "private"},
+        "decided": {
+            "key": HOME_KEY,
+            "category": "private",
+            "suggested_category": None,
+            "facility_name": None,
+            "address_line": None,
+            "city": None,
+            "state": None,
+            "zip5": None,
+            "decided_by": "claude",
+            "decided_at": "2026-12-04T18:00:00Z",
+            "note": None,
+            "first_seen_at": "2026-01-01T12:00:00Z",
+            "labels": 1,
+        },
     }
     assert rows(sessions)[JAIL_KEY] == (
         "county_jail",
@@ -826,6 +840,41 @@ def test_decide_batch_reports_each_outcome(registry, capsys):
     assert {k: v for k, v in after.items() if k != JAIL_KEY} == {
         k: v for k, v in before.items() if k != JAIL_KEY
     }
+
+
+def test_a_database_failure_fails_only_its_key(registry, capsys):
+    """A database error writing one key rolls that decision back, is reported
+    without values, and the next key is still decided."""
+    sessions, _ = registry
+    engine = sessions.kw["bind"]
+
+    def fail_home(_connection, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("UPDATE FACILITIES") and (
+            HOME_KEY in str(parameters)
+        ):
+            raise sqlite3.OperationalError("disk I/O error near 742 Secretive Ln")
+
+    sa.event.listen(engine, "before_cursor_execute", fail_home)
+    try:
+        status, out, _ = run_batch(
+            registry,
+            capsys,
+            [
+                {"key": HOME_KEY, "category": "private"},
+                {"key": LOST_KEY, "category": "private"},
+            ],
+            client=None,
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_home)
+    assert status == 1 and out is not None
+    home, lost = out["results"]
+    assert home["outcome"] == "failed"
+    assert home["error"].startswith("OperationalError")
+    assert "Secretive" not in json.dumps(out)
+    assert lost["outcome"] == "decided"
+    assert rows(sessions)[HOME_KEY][0] == "undecided"
+    assert rows(sessions)[LOST_KEY][0] == "private"
 
 
 def test_decide_batch_refused_without_a_failure_exits_3(registry, capsys):
