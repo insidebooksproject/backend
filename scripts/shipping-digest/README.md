@@ -24,12 +24,14 @@ compose, the database bootstrap and errors write to stderr.
 | `pdf` | `ibp.shipping_digest_pdf` (reads only stdin) | the PDF of the `report` document on stdin |
 | `undecided [--limit N] [--no-address]` | `ibp.facility_registry` | the undecided keys with labels, most mailed postage first (`--limit` 1 to 500, default 100), each with its newest label's address as EasyPost has it now, unless `--no-address` |
 | `decide KEY CATEGORY --by BY [--name NAME] [--note NOTE]` | `ibp.facility_registry` | `{"decided": row}` |
+| `decide-batch --by BY` | `ibp.facility_registry` | many decisions from a JSON list on stdin, in one run ([below](#decide-batch)): `{"counts": ..., "results": [...]}` |
 | `change KEY CATEGORY --by BY [--name NAME] [--note NOTE]` | `ibp.facility_registry` | `{"changed": ..., "facility": row}` |
 | `show KEY` | `ibp.facility_registry` | `{"facility": row}` with what its labels mailed |
 | `list [--category CATEGORY]` | `ibp.facility_registry` | `{"count": n, "facilities": [row]}`, the decided keys |
 
 Every argument is checked by the wrapper before anything runs, against the
-same rules as `ibp/facilities.py` and `ibp/shipping_digest.py`: `--month`
+same rules as `ibp/facilities.py` and `ibp/shipping_digest.py` (and `decide-batch`'s
+stdin, [below](#decide-batch)): `--month`
 is `YYYY-MM` from 2020 to 2100 and already started (America/Chicago), so a
 month the digest would refuse never starts a container; `KEY` is 16
 lowercase hex digits;
@@ -50,6 +52,53 @@ ibp-shipping-digest report --month 2026-11 > 2026-11.json
 ibp-shipping-digest pdf < 2026-11.json > 2026-11.pdf
 ```
 
+### decide-batch
+
+Each `decide` starts its own container (and database bootstrap), about 40
+s on the Pi. `decide-batch --by BY` decides many undecided keys in one
+container. Its stdin is a JSON list of 1 to 500 decisions, at most 1 MiB:
+
+```json
+[
+  {"key": "3f9c0a1b2c3d4e5f", "category": "county_jail",
+   "name": "Example County Jail", "note": "named on the label"},
+  {"key": "0123456789abcdef", "category": "private"}
+]
+```
+
+Each decision is an object of `key` and `category`, with `name` and `note`
+as `decide`'s `--name` and `--note` (left out, or `null`, when there is
+none) and no other field; `--by` covers the whole batch. Every decision is
+checked by the wrapper, and again by the module, with the same rules as
+`decide`'s arguments (a `private` decision takes no name and no note), and
+no key may be given twice. If any decision is bad the whole batch is
+refused, exit 64, before anything runs or is written; the message names the
+decision's number, never a value. The wrapper hands the module a list
+rebuilt from the checked values on the container's stdin, so a name or a
+note never passes through a shell.
+
+Then each key is decided in turn exactly as `decide` would, on its own: an
+institution re-reads its address from EasyPost, and a decision made
+meanwhile is never overwritten. A key refused or failed doesn't stop the
+rest. Stdout is one document whatever the outcomes, the results in the
+order given:
+
+```json
+{
+  "counts": {"decided": 1, "refused": 1, "failed": 0},
+  "results": [
+    {"key": "3f9c0a1b2c3d4e5f", "outcome": "decided", "decided": {"key": "3f9c0a1b2c3d4e5f", "...": "..."}},
+    {"key": "0123456789abcdef", "outcome": "refused", "error": "already decided; use change"}
+  ]
+}
+```
+
+A `refused` or `failed` result's `error` is what `decide` would have said
+on stderr for that key (fixed text, no address). The exit status is 0 if
+every key was decided, 3 if any was refused and none failed, and 1 if any
+failed; the EasyPost key is needed only when the batch has an institution,
+and without it (exit 2) nothing is decided.
+
 ## Privacy
 
 Only `undecided` shows address lines (company, street, city, state, ZIP),
@@ -66,13 +115,15 @@ never written to Docker's json-file container log.
 
 ## Exit status
 
-- 0: ok.
+- 0: ok (`decide-batch`: every key decided).
 - 1: a database or EasyPost failure, or EasyPost's answer didn't fit the
-  key; nothing was written.
-- 2: no EasyPost key, when the command needs one.
+  key; nothing was written (`decide-batch`: at least one key failed; the
+  others are decided or refused as its results say).
+- 2: no EasyPost key, when the command needs one; nothing was written.
 - 3: refused: an unknown key, a key already decided (`decide`) or not
-  decided (`change`), or a decision made meanwhile.
-- 64: a bad argument; nothing ran.
+  decided (`change`), or a decision made meanwhile (`decide-batch`: at
+  least one key refused, none failed; the others are decided).
+- 64: a bad argument, or a bad `decide-batch` stdin; nothing ran.
 - 65: `pdf`'s stdin is not a report's JSON document (not JSON, not an
   object, over 1 MiB, or, from the module, another `schema` or a missing
   figure); nothing was written.
@@ -99,8 +150,9 @@ block stops and asks to be run again. The one-off container is labelled
   deployed.
 - The shipment sync's key file, `~/.config/ibp-shipment-sync/easypost-api-key`
   (see [`scripts/shipment-sync/`](../shipment-sync/README.md)), mounted
-  read-only only for `undecided` (without `--no-address`) and for `decide`
-  or `change` to an institution.
+  read-only only for `undecided` (without `--no-address`), for `decide`
+  or `change` to an institution, and for `decide-batch` with an
+  institution among its decisions.
 - After the upgrade that added facility keys, the `--since` re-sync
   ([Re-evaluating every label's
   unit](../shipment-sync/README.md#re-evaluating-every-labels-unit)):
